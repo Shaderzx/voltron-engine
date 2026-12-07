@@ -101,7 +101,7 @@ Measured with `--max-ctx 262144 --max-batch 4` using 3 random 8-digit passcodes 
 ## Quick Start
 
 ### Requirements
-- Apple Silicon Mac with macOS 15+ and Xcode Command Line Tools (`xcrun metal -std=metal4.0` for Apple10 / M5 Metal 4 `matmul2d`; also includes pure-Metal fallback kernels).
+- Apple Silicon Mac with macOS 26+ and Xcode / Metal 4 Command Line Tools (`xcrun -sdk macosx metal -std=metal4.0` for Apple10 / M5 Metal 4 `matmul2d`, plus pure-Metal fallback kernels).
 - CMake `>= 3.24` (`brew install cmake`, optional `ninja`).
 - Python 3 + `safetensors` + `numpy` + `torch` **offline only** for packing Hugging Face checkpoints into `.vbin`.
 
