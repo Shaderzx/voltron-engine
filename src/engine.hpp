@@ -79,7 +79,9 @@ private:
     MappedWeights weights_;
     MetalContext metal_;
     KVCacheManager kv_;
-    MetalBufferHandle weight_buf_; // zero-copy NoCopy MTLBuffer over the entire mmap'd .vbin/.safetensors!
+    MetalBufferHandle weight_buf_;        // zero-copy NoCopy MTLBuffer over the entire mmap'd .vbin/.safetensors!
+    MetalBufferHandle active_weight_buf_; // compact Private GPU-only copy of dense streaming weights (excl. 6GB sparse ngram tables & embed)
+    std::vector<TensorEntry> active_entries_;
 
     // Reusable scratch buffers (sized for max_tokens_per_batch = max(prefill_chunk, max_batch * (spec_k+1)))
     int max_tokens_ = 1024;
@@ -145,6 +147,7 @@ private:
         void* embed_lookup_bf16 = nullptr;
         void* rms_norm_bf16 = nullptr;
         void* rms_norm_residual_add_bf16 = nullptr;
+        void* rms_norm_res_add_norm_bf16 = nullptr;
         void* gather_rms_norm_bf16 = nullptr;
         void* swiglu_elem_bf16 = nullptr;
         void* gemv_bf16_m1_bf16 = nullptr;
@@ -158,6 +161,8 @@ private:
         void* gemv_q8_g64_fp32 = nullptr;
         void* gemv_q4_m1_bf16 = nullptr;
         void* gemv_q4_m1_fp32 = nullptr;
+        void* gemv_q4_m1_qkvg = nullptr;
+        void* gemv_q4_m1_pair = nullptr;
         void* gemv_q4_bf16 = nullptr;
         void* gemv_q4_fp32 = nullptr;
         void* gemv_q6_g64_m1_bf16 = nullptr;
@@ -194,6 +199,8 @@ private:
         void* ngram_dilated_conv_silu_add_bf16 = nullptr;
         void* apply_rep_penalty_fp32 = nullptr;
         void* sample_logits_kernel = nullptr;
+        void* sample_argmax_pass1 = nullptr;
+        void* sample_argmax_pass2 = nullptr;
     };
 
     const TensorEntry* w_embed_ = nullptr;
@@ -202,7 +209,8 @@ private:
     std::vector<ResolvedLayer> resolved_layers_;
     std::vector<ResolvedNgram> resolved_ngrams_;
     ResolvedPSOs psos_{};
-    MetalBufferHandle dump_row_buf_; // tiny shared staging row used ONLY when dump != nullptr
+    MetalBufferHandle dump_row_buf_;   // tiny shared staging row used ONLY when dump != nullptr
+    MetalBufferHandle argmax_tmp_buf_; // tiny private scratch [max_batch * 64 * 8B] for 2-stage greedy argmax
 
     // Quick layer -> ngram index (-1 if none)
     std::vector<int> layer_to_ngram_;
@@ -212,13 +220,17 @@ private:
     bool alloc_scratch(std::string& err);
     bool build_rope_tables(std::string& err);
     bool resolve_weights_and_psos(std::string& err);
+    bool pack_private_active_weights(std::string& err);
+    const MetalBufferHandle& dense_weight_buf() const {
+        return active_weight_buf_.mtl_buffer ? active_weight_buf_ : weight_buf_;
+    }
     void encode_linear(void* enc, const TensorEntry* w,
                        MetalBufferHandle& in_buf, size_t in_off,
                        MetalBufferHandle& out_buf, size_t out_off,
                        int M, int N, int K, bool out_fp32 = false);
     void encode_swiglu_up_gate(void* enc, const TensorEntry* w1, const TensorEntry* w3,
                                MetalBufferHandle& in_buf, MetalBufferHandle& act_out_buf,
-                               int M, int inter, int hidden);
+                               int M, int inter, int hidden, bool is_concurrent = false);
 };
 
 } // namespace voltron

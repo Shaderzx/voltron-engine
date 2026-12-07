@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace voltron {
@@ -115,6 +116,24 @@ struct RepPenaltySpan {
     int32_t pad;
 };
 
+struct QkvgQ4Desc {
+    uint64_t data_off[4];
+    uint64_t scales_off[4];
+    uint64_t biases_off[4];
+    int32_t  n_rows[4];
+    int32_t  K;
+    int32_t  group_shift;
+};
+
+struct PairQ4Desc {
+    uint64_t data_off[2];
+    uint64_t scales_off[2];
+    uint64_t biases_off[2];
+    int32_t  n_rows[2];
+    int32_t  K;
+    int32_t  group_shift;
+};
+
 constexpr int MAX_ATTN_SPLITS = 64;
 constexpr int SPLIT_STRIDE_F  = 132;
 constexpr size_t META_ALIGN   = 256;
@@ -216,9 +235,157 @@ bool VoltronEngine::init(const EngineOptions& opts, std::string& err) {
         shutdown();
         return false;
     }
+    if (!pack_private_active_weights(err)) {
+        shutdown();
+        return false;
+    }
 
     metal_.save_pipeline_cache();
     metal_.commit_residency();
+    return true;
+}
+
+bool VoltronEngine::pack_private_active_weights(std::string& err) {
+    (void)err;
+    // Collect every unique dense streaming weight tensor (excluding embed_tokens and sparse N-gram tables)
+    std::vector<const TensorEntry*> uniq;
+    std::unordered_map<const TensorEntry*, size_t> ptr_to_idx;
+    auto collect = [&](const TensorEntry* t) {
+        if (!t) return;
+        if (ptr_to_idx.find(t) == ptr_to_idx.end()) {
+            ptr_to_idx[t] = uniq.size();
+            uniq.push_back(t);
+        }
+    };
+
+    collect(w_final_norm_);
+    collect(w_lm_head_);
+    for (const auto& rl : resolved_layers_) {
+        collect(rl.operator_norm);
+        collect(rl.post_operator_norm);
+        collect(rl.ffn_norm);
+        collect(rl.post_ffn_norm);
+        collect(rl.conv_in_proj);
+        collect(rl.conv_weight);
+        collect(rl.conv_out_proj);
+        collect(rl.q_proj);
+        collect(rl.k_proj);
+        collect(rl.v_proj);
+        collect(rl.o_proj);
+        collect(rl.gate_proj);
+        collect(rl.q_norm);
+        collect(rl.k_norm);
+        collect(rl.w1);
+        collect(rl.w2);
+        collect(rl.w3);
+    }
+    for (const auto& rn : resolved_ngrams_) {
+        if (!rn.table) continue;
+        collect(rn.key_proj);
+        collect(rn.value_proj);
+        collect(rn.norm_key);
+        collect(rn.norm_query);
+        collect(rn.domain_norm);
+        collect(rn.domain_gate_w);
+        collect(rn.domain_gate_b);
+        collect(rn.conv_weight);
+    }
+
+    size_t total_bytes = 0;
+    for (const TensorEntry* t : uniq) {
+        total_bytes = align_up(total_bytes + t->data_bytes);
+        if (t->scales_bytes) total_bytes = align_up(total_bytes + t->scales_bytes);
+        if (t->biases_bytes) total_bytes = align_up(total_bytes + t->biases_bytes);
+        if (t->extra_bytes)  total_bytes = align_up(total_bytes + t->extra_bytes);
+    }
+
+    // Keep well within working set (covers all 7 profiles: 1.0 GB Q4 up to 3.55 GB BF16)
+    constexpr size_t MAX_PRIVATE_ACTIVE_BYTES = 4500ULL * 1024ULL * 1024ULL;
+    if (total_bytes == 0 || total_bytes > MAX_PRIVATE_ACTIVE_BYTES) {
+        return true; // fall back cleanly to zero-copy weight_buf_
+    }
+
+    active_weight_buf_ = metal_.alloc_private(total_bytes);
+    if (!active_weight_buf_.mtl_buffer) {
+        return true; // fall back cleanly to zero-copy weight_buf_
+    }
+
+    active_entries_.resize(uniq.size());
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        id<MTLBuffer> src = mtl_buf(weight_buf_);
+        id<MTLBuffer> dst = mtl_buf(active_weight_buf_);
+
+        size_t off = 0;
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            const TensorEntry* s = uniq[i];
+            TensorEntry copy = *s;
+            copy.data_offset = off;
+            if (s->data_bytes) {
+                [bl copyFromBuffer:src sourceOffset:s->data_offset toBuffer:dst destinationOffset:off size:s->data_bytes];
+                off = align_up(off + s->data_bytes);
+            }
+            if (s->scales_bytes) {
+                copy.scales_offset = off;
+                [bl copyFromBuffer:src sourceOffset:s->scales_offset toBuffer:dst destinationOffset:off size:s->scales_bytes];
+                off = align_up(off + s->scales_bytes);
+            }
+            if (s->biases_bytes) {
+                copy.biases_offset = off;
+                [bl copyFromBuffer:src sourceOffset:s->biases_offset toBuffer:dst destinationOffset:off size:s->biases_bytes];
+                off = align_up(off + s->biases_bytes);
+            }
+            if (s->extra_bytes) {
+                copy.extra_offset = off;
+                [bl copyFromBuffer:src sourceOffset:s->extra_offset toBuffer:dst destinationOffset:off size:s->extra_bytes];
+                off = align_up(off + s->extra_bytes);
+            }
+            active_entries_[i] = std::move(copy);
+        }
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+
+    auto remap = [&](const TensorEntry*& p) {
+        if (!p) return;
+        auto it = ptr_to_idx.find(p);
+        if (it != ptr_to_idx.end()) p = &active_entries_[it->second];
+    };
+    remap(w_final_norm_);
+    remap(w_lm_head_);
+    for (auto& rl : resolved_layers_) {
+        remap(rl.operator_norm);
+        remap(rl.post_operator_norm);
+        remap(rl.ffn_norm);
+        remap(rl.post_ffn_norm);
+        remap(rl.conv_in_proj);
+        remap(rl.conv_weight);
+        remap(rl.conv_out_proj);
+        remap(rl.q_proj);
+        remap(rl.k_proj);
+        remap(rl.v_proj);
+        remap(rl.o_proj);
+        remap(rl.gate_proj);
+        remap(rl.q_norm);
+        remap(rl.k_norm);
+        remap(rl.w1);
+        remap(rl.w2);
+        remap(rl.w3);
+    }
+    for (auto& rn : resolved_ngrams_) {
+        if (!rn.table) continue;
+        remap(rn.key_proj);
+        remap(rn.value_proj);
+        remap(rn.norm_key);
+        remap(rn.norm_query);
+        remap(rn.domain_norm);
+        remap(rn.domain_gate_w);
+        remap(rn.domain_gate_b);
+        remap(rn.conv_weight);
+    }
     return true;
 }
 
@@ -319,6 +486,7 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
     if (!load_pso(psos_.embed_lookup_bf16, "embed_lookup_bf16") ||
         !load_pso(psos_.rms_norm_bf16, "rms_norm_bf16") ||
         !load_pso(psos_.rms_norm_residual_add_bf16, "rms_norm_residual_add_bf16") ||
+        !load_pso(psos_.rms_norm_res_add_norm_bf16, "rms_norm_res_add_norm_bf16") ||
         !load_pso(psos_.gather_rms_norm_bf16, "gather_rms_norm_bf16") ||
         !load_pso(psos_.swiglu_elem_bf16, "swiglu_elem_bf16") ||
         !load_pso(psos_.qk_norm_rope_kv_store, "qk_norm_rope_kv_store") ||
@@ -330,7 +498,9 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
         !load_pso(psos_.attn_swa_prefill, "attn_swa_prefill") ||
         !load_pso(psos_.short_conv_fused_bf16, "short_conv_fused_bf16") ||
         !load_pso(psos_.apply_rep_penalty_fp32, "apply_rep_penalty_fp32") ||
-        !load_pso(psos_.sample_logits_kernel, "sample_logits_kernel")) {
+        !load_pso(psos_.sample_logits_kernel, "sample_logits_kernel") ||
+        !load_pso(psos_.sample_argmax_pass1, "sample_argmax_pass1") ||
+        !load_pso(psos_.sample_argmax_pass2, "sample_argmax_pass2")) {
         return false;
     }
     if (any_ngram && opts_.enable_ngram) {
@@ -371,6 +541,8 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
     if (has_q4) {
         if (!load_pso(psos_.gemv_q4_m1_bf16, "gemv_q4_m1_bf16") ||
             !load_pso(psos_.gemv_q4_m1_fp32, "gemv_q4_m1_fp32") ||
+            !load_pso(psos_.gemv_q4_m1_qkvg, "gemv_q4_m1_qkvg") ||
+            !load_pso(psos_.gemv_q4_m1_pair, "gemv_q4_m1_pair") ||
             !load_pso(psos_.gemv_q4_bf16, "gemv_q4_bf16") ||
             !load_pso(psos_.gemv_q4_fp32, "gemv_q4_fp32") ||
             !load_pso(psos_.gemv_swiglu_q4_m1, "gemv_swiglu_q4_m1") ||
@@ -417,14 +589,17 @@ void VoltronEngine::shutdown() {
     metal_.free_buffer(attn_split_buf_);
     metal_.free_buffer(meta_buf_);
     metal_.free_buffer(dump_row_buf_);
+    metal_.free_buffer(argmax_tmp_buf_);
     metal_.free_buffer(rope_full_inv_freq_);
     metal_.free_buffer(rope_swa_inv_freq_);
+    metal_.free_buffer(active_weight_buf_);
     metal_.free_buffer(weight_buf_);
     metal_.shutdown();
     weights_.unload();
     layer_to_ngram_.clear();
     resolved_layers_.clear();
     resolved_ngrams_.clear();
+    active_entries_.clear();
     psos_ = {};
 }
 
@@ -474,8 +649,9 @@ bool VoltronEngine::alloc_scratch(std::string& err) {
 
     // 8 MB shared metadata staging buffer (tokens, positions, spans, sampling params, rep penalty history)
     meta_buf_ = metal_.alloc_shared(8 * 1024 * 1024);
+    argmax_tmp_buf_ = metal_.alloc_private(size_t(opts_.max_batch_size) * 64 * 8);
 
-    if (!x_buf_.mtl_buffer || !norm_buf_.mtl_buffer || !dump_row_buf_.mtl_buffer || !q_buf_.mtl_buffer || !k_buf_.mtl_buffer ||
+    if (!x_buf_.mtl_buffer || !norm_buf_.mtl_buffer || !dump_row_buf_.mtl_buffer || !argmax_tmp_buf_.mtl_buffer || !q_buf_.mtl_buffer || !k_buf_.mtl_buffer ||
         !v_buf_.mtl_buffer || !attn_out_buf_.mtl_buffer || !gate_buf_.mtl_buffer || !bcx_buf_.mtl_buffer ||
         !conv_out_buf_.mtl_buffer || !mlp_gate_buf_.mtl_buffer || !mlp_up_buf_.mtl_buffer ||
         !mlp_out_buf_.mtl_buffer || !ngram_emb_buf_.mtl_buffer || !ngram_k_buf_.mtl_buffer ||
@@ -525,7 +701,7 @@ void VoltronEngine::encode_linear(
     bool out_fp32)
 {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_ptr;
-    id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
+    id<MTLBuffer> wbuf = mtl_buf(dense_weight_buf());
     id<MTLBuffer> ibuf = mtl_buf(in_buf);
     id<MTLBuffer> obuf = mtl_buf(out_buf);
     const size_t out_elem_sz = out_fp32 ? sizeof(float) : sizeof(uint16_t);
@@ -728,12 +904,13 @@ void VoltronEngine::encode_swiglu_up_gate(
     const TensorEntry* w3,
     MetalBufferHandle& in_buf,
     MetalBufferHandle& act_out_buf,
-    int M, int inter, int hidden)
+    int M, int inter, int hidden,
+    bool is_concurrent)
 {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_ptr;
     const bool allow_m4 = opts_.use_metal4_gemm && metal_.supports_metal4();
     if ((M <= 4 || !allow_m4) && w1->dtype == w3->dtype) {
-        id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
+        id<MTLBuffer> wbuf = mtl_buf(dense_weight_buf());
         id<MTLBuffer> ibuf = mtl_buf(in_buf);
         id<MTLBuffer> obuf = mtl_buf(act_out_buf);
         if (w1->dtype == DType::BF16) {
@@ -867,6 +1044,9 @@ void VoltronEngine::encode_swiglu_up_gate(
 
     encode_linear(enc_ptr, w1, in_buf, 0, act_out_buf, 0, M, inter, hidden, false);
     encode_linear(enc_ptr, w3, in_buf, 0, mlp_up_buf_, 0, M, inter, hidden, false);
+    if (is_concurrent) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
     int total = M * inter;
     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)psos_.swiglu_elem_bf16;
     [enc setComputePipelineState:pso];
@@ -1018,11 +1198,16 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
         StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_, nullptr, nullptr, has_rep, max_rep);
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
-        id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
-        id<MTLBuffer> mbuf = mtl_buf(meta_buf_);
+        id<MTLBuffer> wbuf  = mtl_buf(weight_buf_);
+        id<MTLBuffer> dwbuf = mtl_buf(dense_weight_buf());
+        id<MTLBuffer> mbuf  = mtl_buf(meta_buf_);
 
+        const bool use_conc = false;
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        const bool allow_fused_norm = (dump == nullptr);
+
+        auto barrier = [&]() {};
 
         const int H = cfg.hidden_size;
         const int Q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -1060,6 +1245,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
             [enc dispatchThreadgroups:MTLSizeMake((h4 + 255) / 256, T, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+        barrier();
 
         if (dump) {
             dump->embed_head = dump_bf16_row(x_buf_, T - 1);
@@ -1071,32 +1257,36 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
         int max_pos = 0;
         for (int p : batch.positions) max_pos = std::max(max_pos, p);
 
+        bool norm_ready = false;
+
         // 2. 24-layer LFM3 Tri-Hybrid Backbone + 6 Domain-Gated N-gram Layers
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto& rl = resolved_layers_[l];
             const LayerType ltype = cfg.layer_types[l];
 
-            // Pre-operator RMSNorm: norm_buf_ = RMSNorm(x_buf_, operator_norm)
-            {
+            // Pre-operator RMSNorm (skipped when fused into previous layer's post_ffn_norm!)
+            if (!norm_ready) {
                 [enc setComputePipelineState:as_pso(psos_.rms_norm_bf16)];
                 [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:wbuf offset:rl.operator_norm->data_offset atIndex:1];
+                [enc setBuffer:dwbuf offset:rl.operator_norm->data_offset atIndex:1];
                 [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
                 [enc setBytes:&H length:sizeof(H) atIndex:3];
                 [enc setBytes:&eps length:sizeof(eps) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
             }
+            norm_ready = false;
 
             if (ltype == LayerType::CONV) {
-                // ShortConv: in_proj -> fused(B*x, causal_conv1d, C*out) -> out_proj
                 encode_linear((__bridge void*)enc, rl.conv_in_proj,
                               norm_buf_, 0, bcx_buf_, 0, T, 3 * H, H, false);
+                barrier();
                 {
                     ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B};
                     [enc setComputePipelineState:as_pso(psos_.short_conv_fused_bf16)];
                     [enc setBuffer:mtl_buf(bcx_buf_) offset:0 atIndex:0];
-                    [enc setBuffer:wbuf offset:rl.conv_weight->data_offset atIndex:1];
+                    [enc setBuffer:dwbuf offset:rl.conv_weight->data_offset atIndex:1];
                     [enc setBuffer:mtl_buf(kv_.conv_state_pool) offset:0 atIndex:2];
                     [enc setBuffer:mtl_buf(conv_out_buf_) offset:0 atIndex:3];
                     [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
@@ -1104,21 +1294,49 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                     [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
+                barrier();
                 encode_linear((__bridge void*)enc, rl.conv_out_proj,
                               conv_out_buf_, 0, mlp_out_buf_, 0, T, H, H, false);
+                barrier();
             } else {
-                // Full or Sliding Attention
                 const bool is_full = (ltype == LayerType::FULL_ATTENTION);
-                encode_linear((__bridge void*)enc, rl.q_proj,
-                              norm_buf_, 0, q_buf_, 0, T, Q_dim, H, false);
-                encode_linear((__bridge void*)enc, rl.k_proj,
-                              norm_buf_, 0, k_buf_, 0, T, KV_dim, H, false);
-                encode_linear((__bridge void*)enc, rl.v_proj,
-                              norm_buf_, 0, v_buf_, 0, T, KV_dim, H, false);
-                encode_linear((__bridge void*)enc, rl.gate_proj,
-                              norm_buf_, 0, gate_buf_, 0, T, cfg.num_attention_heads, H, true);
+                const bool can_fuse_qkvg = (T == 1) &&
+                    (rl.q_proj->dtype == DType::Q4_G64 || rl.q_proj->dtype == DType::Q4_G32) &&
+                    (rl.k_proj->dtype == rl.q_proj->dtype) &&
+                    (rl.v_proj->dtype == rl.q_proj->dtype) &&
+                    (rl.gate_proj->dtype == rl.q_proj->dtype) &&
+                    (Q_dim % 8 == 0) && (KV_dim % 8 == 0) && (cfg.num_attention_heads % 8 == 0);
+                if (can_fuse_qkvg) {
+                    QkvgQ4Desc qd{};
+                    qd.data_off[0] = rl.q_proj->data_offset;   qd.scales_off[0] = rl.q_proj->scales_offset;   qd.biases_off[0] = rl.q_proj->biases_offset;   qd.n_rows[0] = Q_dim;
+                    qd.data_off[1] = rl.k_proj->data_offset;   qd.scales_off[1] = rl.k_proj->scales_offset;   qd.biases_off[1] = rl.k_proj->biases_offset;   qd.n_rows[1] = KV_dim;
+                    qd.data_off[2] = rl.v_proj->data_offset;   qd.scales_off[2] = rl.v_proj->scales_offset;   qd.biases_off[2] = rl.v_proj->biases_offset;   qd.n_rows[2] = KV_dim;
+                    qd.data_off[3] = rl.gate_proj->data_offset; qd.scales_off[3] = rl.gate_proj->scales_offset; qd.biases_off[3] = rl.gate_proj->biases_offset; qd.n_rows[3] = cfg.num_attention_heads;
+                    qd.K = H;
+                    qd.group_shift = (rl.q_proj->dtype == DType::Q4_G32) ? 2 : 3;
+                    int total_rows = Q_dim + KV_dim + KV_dim + cfg.num_attention_heads;
+                    [enc setComputePipelineState:as_pso(psos_.gemv_q4_m1_qkvg)];
+                    [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:dwbuf offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:3];
+                    [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:4];
+                    [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:5];
+                    [enc setBytes:&qd length:sizeof(qd) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(total_rows / 8, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    encode_linear((__bridge void*)enc, rl.q_proj,
+                                  norm_buf_, 0, q_buf_, 0, T, Q_dim, H, false);
+                    encode_linear((__bridge void*)enc, rl.k_proj,
+                                  norm_buf_, 0, k_buf_, 0, T, KV_dim, H, false);
+                    encode_linear((__bridge void*)enc, rl.v_proj,
+                                  norm_buf_, 0, v_buf_, 0, T, KV_dim, H, false);
+                    encode_linear((__bridge void*)enc, rl.gate_proj,
+                                  norm_buf_, 0, gate_buf_, 0, T, cfg.num_attention_heads, H, true);
+                }
+                barrier();
 
-                // QK Norm + NeoX RoPE (+ KV store when full or SWA decode)
                 AttnNormRopeParams nrp{};
                 nrp.T = T;
                 nrp.num_q_heads = cfg.num_attention_heads;
@@ -1134,7 +1352,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                 if (is_full) {
                     nrp.store_mode = is_fp8_kv ? 2 : 1;
                 } else {
-                    nrp.store_mode = batch.is_pure_decode ? 3 : 0; // SWA prefill commits ring AFTER attn!
+                    nrp.store_mode = batch.is_pure_decode ? 3 : 0;
                 }
 
                 {
@@ -1142,8 +1360,8 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                     [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
                     [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:1];
                     [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:2];
-                    [enc setBuffer:wbuf offset:rl.q_norm->data_offset atIndex:3];
-                    [enc setBuffer:wbuf offset:rl.k_norm->data_offset atIndex:4];
+                    [enc setBuffer:dwbuf offset:rl.q_norm->data_offset atIndex:3];
+                    [enc setBuffer:dwbuf offset:rl.k_norm->data_offset atIndex:4];
                     [enc setBuffer:mtl_buf(is_full ? rope_full_inv_freq_ : rope_swa_inv_freq_) offset:0 atIndex:5];
                     [enc setBuffer:mbuf offset:meta.pos_off atIndex:6];
                     [enc setBuffer:mbuf offset:meta.slots_off atIndex:7];
@@ -1158,8 +1376,8 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                     [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads + cfg.num_key_value_heads, T, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
+                barrier();
 
-                // Causal GQA Attention + Fused Per-Head Sigmoid Gate
                 AttnParams ap{};
                 ap.T = T;
                 ap.B_seqs = B;
@@ -1175,6 +1393,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                 ap.sliding_window = cfg.sliding_window;
                 ap.is_fp8 = is_fp8_kv ? 1 : 0;
 
+                bool swa_needs_commit = false;
                 if (is_full) {
                     if (batch.is_pure_decode && (max_pos + 1) >= 256) {
                         int n_splits = std::min(MAX_ATTN_SPLITS, std::max(4, (max_pos + 1 + 63) / 64));
@@ -1194,6 +1413,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBytes:&ap length:sizeof(ap) atIndex:11];
                         [enc dispatchThreadgroups:MTLSizeMake(n_splits, cfg.num_attention_heads, B)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        barrier();
 
                         [enc setComputePipelineState:as_pso(psos_.attn_full_splitk_reduce)];
                         [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:0];
@@ -1248,82 +1468,211 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBytes:&ap length:sizeof(ap) atIndex:10];
                         [enc dispatchThreadgroups:MTLSizeMake(T, cfg.num_attention_heads, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                        // Commit last min(tok_count, W) tokens to SWA ring pool after prefill attn
-                        [enc setComputePipelineState:as_pso(psos_.swa_commit_ring_fp16)];
-                        [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:0];
-                        [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:1];
-                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
-                        [enc setBuffer:mtl_buf(kv_.swa_k_pool) offset:0 atIndex:3];
-                        [enc setBuffer:mtl_buf(kv_.swa_v_pool) offset:0 atIndex:4];
-                        [enc setBytes:&nrp length:sizeof(nrp) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, B, 1)
-                            threadsPerThreadgroup:MTLSizeMake(cfg.head_dim, 1, 1)];
+                        swa_needs_commit = true;
                     }
                 }
+                barrier();
 
-                // Output projection: mlp_out_buf_ = o_proj(attn_out_buf_)
+                // Overlap SWA ring commit with o_proj (disjoint buffers!)
+                if (swa_needs_commit) {
+                    [enc setComputePipelineState:as_pso(psos_.swa_commit_ring_fp16)];
+                    [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
+                    [enc setBuffer:mtl_buf(kv_.swa_k_pool) offset:0 atIndex:3];
+                    [enc setBuffer:mtl_buf(kv_.swa_v_pool) offset:0 atIndex:4];
+                    [enc setBytes:&nrp length:sizeof(nrp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(cfg.head_dim, 1, 1)];
+                }
                 encode_linear((__bridge void*)enc, rl.o_proj,
                               attn_out_buf_, 0, mlp_out_buf_, 0, T, H, Q_dim, false);
+                barrier();
             }
 
-            // Sandwich post_operator_norm + residual add into x_buf_
+            // FUSED post_operator_norm + residual add + pre-FFN RMSNorm!
             {
-                [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
+                [enc setComputePipelineState:as_pso(psos_.rms_norm_res_add_norm_bf16)];
                 [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                 [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
-                [enc setBuffer:wbuf offset:rl.post_operator_norm->data_offset atIndex:2];
-                [enc setBytes:&H length:sizeof(H) atIndex:3];
-                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                [enc setBuffer:dwbuf offset:rl.post_operator_norm->data_offset atIndex:2];
+                [enc setBuffer:dwbuf offset:rl.ffn_norm->data_offset atIndex:3];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:4];
+                [enc setBytes:&H length:sizeof(H) atIndex:5];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:6];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-
-            // Pre-FFN RMSNorm
-            {
-                [enc setComputePipelineState:as_pso(psos_.rms_norm_bf16)];
-                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:wbuf offset:rl.ffn_norm->data_offset atIndex:1];
-                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
-                [enc setBytes:&H length:sizeof(H) atIndex:3];
-                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
+            barrier();
 
             // SwiGLU MLP: w1 + w3 + SiLU * mul -> w2
             encode_swiglu_up_gate((__bridge void*)enc, rl.w1, rl.w3,
-                                  norm_buf_, mlp_gate_buf_, T, inter, H);
-            encode_linear((__bridge void*)enc, rl.w2,
-                          mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+                                  norm_buf_, mlp_gate_buf_, T, inter, H, use_conc);
+            barrier();
 
-            // Sandwich post_ffn_norm + residual add into x_buf_
-            {
-                [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
-                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
-                [enc setBuffer:wbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
-                [enc setBytes:&H length:sizeof(H) atIndex:3];
-                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-
-            if (dump) {
-                dump->pre_ngram_layers[l] = dump_bf16_row(x_buf_, T - 1);
-            }
-
-            // Domain-Gated Conditional N-gram Memory Injection (100% GPU-resident!)
             const int ng_idx = layer_to_ngram_[l];
-            if (opts_.enable_ngram && ng_idx >= 0) {
+            const bool has_ng = opts_.enable_ngram && ng_idx >= 0 && resolved_ngrams_[ng_idx].table != nullptr;
+
+            if (has_ng && allow_fused_norm) {
                 const auto& nc = cfg.ngram_configs[ng_idx];
                 const auto& rn = resolved_ngrams_[ng_idx];
-                if (rn.table) {
+                const bool is_i8 = (rn.table->dtype == DType::INT8_ROW);
+
+                NgramHashParams hp{};
+                hp.T = T;
+                hp.B_seqs = B;
+                hp.ngram_idx = ng_idx;
+                hp.num_ngram = static_cast<int>(cfg.ngram_configs.size());
+                hp.n_heads = nc.n_heads();
+                hp.heads_per_ngram = nc.heads_per_ngram;
+                hp.head_dim = nc.head_dim();
+                hp.embed_dim = nc.embed_dim;
+                hp.eos_token_id = nc.eos_token_id;
+                hp.pad_token_id = nc.pad_token_id;
+                hp.is_int8_row = is_i8 ? 1 : 0;
+
+                // Concurrent wave 1: w2 + ngram_hash_lookup (disjoint buffers!)
+                encode_linear((__bridge void*)enc, rl.w2,
+                              mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+                {
+                    [enc setComputePipelineState:as_pso(psos_.ngram_hash_lookup)];
+                    [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.tok_seq_off atIndex:1];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
+                    [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:3];
+                    [enc setBuffer:wbuf offset:rn.multipliers->data_offset atIndex:4];
+                    [enc setBuffer:wbuf offset:rn.vocab_sizes->data_offset atIndex:5];
+                    [enc setBuffer:wbuf offset:rn.head_offsets->data_offset atIndex:6];
+                    [enc setBuffer:wbuf offset:rn.table->data_offset atIndex:7];
+                    [enc setBuffer:wbuf offset:rn.table->data_offset atIndex:8];
+                    [enc setBuffer:wbuf offset:(is_i8 ? rn.table->scales_offset : rn.table->data_offset) atIndex:9];
+                    [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:10];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(hp.n_heads, T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                barrier();
+
+                // Concurrent wave 2: post_ffn_norm_add + ngram_update_tok_hist + key_proj + value_proj!
+                {
+                    [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:dwbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
+                    [enc setBytes:&H length:sizeof(H) atIndex:3];
+                    [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                    [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                {
+                    [enc setComputePipelineState:as_pso(psos_.ngram_update_tok_hist)];
+                    [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:1];
+                    [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:2];
+                    [enc setBytes:&hp.ngram_idx length:sizeof(hp.ngram_idx) atIndex:3];
+                    [enc setBytes:&hp.num_ngram length:sizeof(hp.num_ngram) atIndex:4];
+                    [enc setBytes:&B length:sizeof(B) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                }
+                if (T == 1 && (rn.key_proj->dtype == DType::Q4_G64 || rn.key_proj->dtype == DType::Q4_G32) &&
+                    rn.value_proj->dtype == rn.key_proj->dtype && (H % 8 == 0)) {
+                    PairQ4Desc pd{};
+                    pd.data_off[0] = rn.key_proj->data_offset;   pd.scales_off[0] = rn.key_proj->scales_offset;   pd.biases_off[0] = rn.key_proj->biases_offset;   pd.n_rows[0] = H;
+                    pd.data_off[1] = rn.value_proj->data_offset; pd.scales_off[1] = rn.value_proj->scales_offset; pd.biases_off[1] = rn.value_proj->biases_offset; pd.n_rows[1] = H;
+                    pd.K = nc.embed_dim;
+                    pd.group_shift = (rn.key_proj->dtype == DType::Q4_G32) ? 2 : 3;
+                    [enc setComputePipelineState:as_pso(psos_.gemv_q4_m1_pair)];
+                    [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:dwbuf offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:3];
+                    [enc setBytes:&pd length:sizeof(pd) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((2 * H) / 8, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    encode_linear((__bridge void*)enc, rn.key_proj,
+                                  ngram_emb_buf_, 0, ngram_k_buf_, 0, T, H, nc.embed_dim, false);
+                    encode_linear((__bridge void*)enc, rn.value_proj,
+                                  ngram_emb_buf_, 0, ngram_v_buf_, 0, T, H, nc.embed_dim, false);
+                }
+                barrier();
+
+                {
+                    NgramGateParams gp{T, H, nc.norm_eps, nc.pad_token_id, nc.use_domain_gate ? 1 : 0};
+                    [enc setComputePipelineState:as_pso(psos_.ngram_gate_scale_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:dwbuf offset:rn.norm_key->data_offset atIndex:3];
+                    [enc setBuffer:dwbuf offset:rn.norm_query->data_offset atIndex:4];
+                    [enc setBuffer:dwbuf offset:rn.domain_norm->data_offset atIndex:5];
+                    [enc setBuffer:dwbuf offset:rn.domain_gate_w->data_offset atIndex:6];
+                    [enc setBuffer:dwbuf offset:rn.domain_gate_b->data_offset atIndex:7];
+                    [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:8];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                barrier();
+
+                {
+                    NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                    [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:dwbuf offset:rn.conv_weight->data_offset atIndex:2];
+                    [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
+                    [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                barrier();
+            } else {
+                encode_linear((__bridge void*)enc, rl.w2,
+                              mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+                barrier();
+
+                if (!has_ng && allow_fused_norm && (l + 1) < cfg.num_hidden_layers) {
+                    // FUSED post_ffn_norm + residual add + NEXT layer's pre-operator RMSNorm!
+                    [enc setComputePipelineState:as_pso(psos_.rms_norm_res_add_norm_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:dwbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
+                    [enc setBuffer:dwbuf offset:resolved_layers_[l + 1].operator_norm->data_offset atIndex:3];
+                    [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:4];
+                    [enc setBytes:&H length:sizeof(H) atIndex:5];
+                    [enc setBytes:&eps length:sizeof(eps) atIndex:6];
+                    [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                    norm_ready = true;
+                } else {
+                    [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:dwbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
+                    [enc setBytes:&H length:sizeof(H) atIndex:3];
+                    [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                    [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                }
+
+                if (dump) {
+                    dump->pre_ngram_layers[l] = dump_bf16_row(x_buf_, T - 1);
+                }
+
+                if (has_ng) {
+                    const auto& nc = cfg.ngram_configs[ng_idx];
+                    const auto& rn = resolved_ngrams_[ng_idx];
                     const bool is_i8 = (rn.table->dtype == DType::INT8_ROW);
 
-                    // 1. Multi-order hash + table gather -> ngram_emb_buf_
                     NgramHashParams hp{};
                     hp.T = T;
                     hp.B_seqs = B;
@@ -1354,8 +1703,6 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc dispatchThreadgroups:MTLSizeMake(hp.n_heads, T, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     }
-
-                    // 2. Update tok_hist_pool after lookup
                     {
                         [enc setComputePipelineState:as_pso(psos_.ngram_update_tok_hist)];
                         [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
@@ -1367,38 +1714,32 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
                     }
-
-                    // 3. key_proj and value_proj
                     encode_linear((__bridge void*)enc, rn.key_proj,
                                   ngram_emb_buf_, 0, ngram_k_buf_, 0, T, H, nc.embed_dim, false);
                     encode_linear((__bridge void*)enc, rn.value_proj,
                                   ngram_emb_buf_, 0, ngram_v_buf_, 0, T, H, nc.embed_dim, false);
-
-                    // 4. Context gate + Domain gate + scale ngram_v_buf_ in-place
                     {
                         NgramGateParams gp{T, H, nc.norm_eps, nc.pad_token_id, nc.use_domain_gate ? 1 : 0};
                         [enc setComputePipelineState:as_pso(psos_.ngram_gate_scale_bf16)];
                         [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                         [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:1];
                         [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:2];
-                        [enc setBuffer:wbuf offset:rn.norm_key->data_offset atIndex:3];
-                        [enc setBuffer:wbuf offset:rn.norm_query->data_offset atIndex:4];
-                        [enc setBuffer:wbuf offset:rn.domain_norm->data_offset atIndex:5];
-                        [enc setBuffer:wbuf offset:rn.domain_gate_w->data_offset atIndex:6];
-                        [enc setBuffer:wbuf offset:rn.domain_gate_b->data_offset atIndex:7];
+                        [enc setBuffer:dwbuf offset:rn.norm_key->data_offset atIndex:3];
+                        [enc setBuffer:dwbuf offset:rn.norm_query->data_offset atIndex:4];
+                        [enc setBuffer:dwbuf offset:rn.domain_norm->data_offset atIndex:5];
+                        [enc setBuffer:dwbuf offset:rn.domain_gate_w->data_offset atIndex:6];
+                        [enc setBuffer:dwbuf offset:rn.domain_gate_b->data_offset atIndex:7];
                         [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:8];
                         [enc setBytes:&gp length:sizeof(gp) atIndex:9];
                         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
-
-                    // 5. Causal dilated conv1d (kernel=4, dilation=2) + SiLU + residual add into x_buf_
                     {
                         NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
                         [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
                         [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                         [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
-                        [enc setBuffer:wbuf offset:rn.conv_weight->data_offset atIndex:2];
+                        [enc setBuffer:dwbuf offset:rn.conv_weight->data_offset atIndex:2];
                         [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
                         [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
                         [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
@@ -1406,10 +1747,10 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                 }
-            }
 
-            if (dump) {
-                dump->post_ngram_layers[l] = dump_bf16_row(x_buf_, T - 1);
+                if (dump) {
+                    dump->post_ngram_layers[l] = dump_bf16_row(x_buf_, T - 1);
+                }
             }
         }
 
@@ -1418,7 +1759,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
             {
                 [enc setComputePipelineState:as_pso(psos_.gather_rms_norm_bf16)];
                 [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:wbuf offset:w_final_norm_->data_offset atIndex:1];
+                [enc setBuffer:dwbuf offset:w_final_norm_->data_offset atIndex:1];
                 [enc setBuffer:mbuf offset:meta.logit_idx_off atIndex:2];
                 [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:3];
                 [enc setBytes:&H length:sizeof(H) atIndex:4];
@@ -1426,6 +1767,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                 [enc dispatchThreadgroups:MTLSizeMake(num_logits, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            barrier();
 
             if (dump) {
                 dump->final_norm_head = dump_bf16_row(norm_buf_, num_logits - 1);
@@ -1490,11 +1832,13 @@ bool VoltronEngine::decode_step_sample(
         StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_, &params, &step_counters, has_rep, max_rep);
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
-        id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
-        id<MTLBuffer> mbuf = mtl_buf(meta_buf_);
+        id<MTLBuffer> wbuf  = mtl_buf(weight_buf_);
+        id<MTLBuffer> dwbuf = mtl_buf(dense_weight_buf());
+        id<MTLBuffer> mbuf  = mtl_buf(meta_buf_);
 
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        auto barrier = [&]() {};
 
         const int H = cfg.hidden_size;
         const int Q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -1519,32 +1863,39 @@ bool VoltronEngine::decode_step_sample(
             [enc dispatchThreadgroups:MTLSizeMake((h4 + 255) / 256, T, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+        barrier();
 
-        // 2. 24 layers + 6 N-gram layers
+        bool norm_ready = false;
+        bool final_norm_ready = false;
+
+        // 2. 24 layers + 6 N-gram layers (concurrent waves + fused sandwich norms!)
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto& rl = resolved_layers_[l];
             const LayerType ltype = cfg.layer_types[l];
 
-            // Pre-operator RMSNorm
-            {
+            // Pre-operator RMSNorm (skipped when fused into previous layer!)
+            if (!norm_ready) {
                 [enc setComputePipelineState:as_pso(psos_.rms_norm_bf16)];
                 [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:wbuf offset:rl.operator_norm->data_offset atIndex:1];
+                [enc setBuffer:dwbuf offset:rl.operator_norm->data_offset atIndex:1];
                 [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
                 [enc setBytes:&H length:sizeof(H) atIndex:3];
                 [enc setBytes:&eps length:sizeof(eps) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
             }
+            norm_ready = false;
 
             if (ltype == LayerType::CONV) {
                 encode_linear((__bridge void*)enc, rl.conv_in_proj,
                               norm_buf_, 0, bcx_buf_, 0, T, 3 * H, H, false);
+                barrier();
                 {
                     ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B};
                     [enc setComputePipelineState:as_pso(psos_.short_conv_fused_bf16)];
                     [enc setBuffer:mtl_buf(bcx_buf_) offset:0 atIndex:0];
-                    [enc setBuffer:wbuf offset:rl.conv_weight->data_offset atIndex:1];
+                    [enc setBuffer:dwbuf offset:rl.conv_weight->data_offset atIndex:1];
                     [enc setBuffer:mtl_buf(kv_.conv_state_pool) offset:0 atIndex:2];
                     [enc setBuffer:mtl_buf(conv_out_buf_) offset:0 atIndex:3];
                     [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
@@ -1552,18 +1903,48 @@ bool VoltronEngine::decode_step_sample(
                     [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
+                barrier();
                 encode_linear((__bridge void*)enc, rl.conv_out_proj,
                               conv_out_buf_, 0, mlp_out_buf_, 0, T, H, H, false);
+                barrier();
             } else {
                 const bool is_full = (ltype == LayerType::FULL_ATTENTION);
-                encode_linear((__bridge void*)enc, rl.q_proj,
-                              norm_buf_, 0, q_buf_, 0, T, Q_dim, H, false);
-                encode_linear((__bridge void*)enc, rl.k_proj,
-                              norm_buf_, 0, k_buf_, 0, T, KV_dim, H, false);
-                encode_linear((__bridge void*)enc, rl.v_proj,
-                              norm_buf_, 0, v_buf_, 0, T, KV_dim, H, false);
-                encode_linear((__bridge void*)enc, rl.gate_proj,
-                              norm_buf_, 0, gate_buf_, 0, T, cfg.num_attention_heads, H, true);
+                const bool can_fuse_qkvg = (T == 1) &&
+                    (rl.q_proj->dtype == DType::Q4_G64 || rl.q_proj->dtype == DType::Q4_G32) &&
+                    (rl.k_proj->dtype == rl.q_proj->dtype) &&
+                    (rl.v_proj->dtype == rl.q_proj->dtype) &&
+                    (rl.gate_proj->dtype == rl.q_proj->dtype) &&
+                    (Q_dim % 8 == 0) && (KV_dim % 8 == 0) && (cfg.num_attention_heads % 8 == 0);
+                if (can_fuse_qkvg) {
+                    QkvgQ4Desc qd{};
+                    qd.data_off[0] = rl.q_proj->data_offset;   qd.scales_off[0] = rl.q_proj->scales_offset;   qd.biases_off[0] = rl.q_proj->biases_offset;   qd.n_rows[0] = Q_dim;
+                    qd.data_off[1] = rl.k_proj->data_offset;   qd.scales_off[1] = rl.k_proj->scales_offset;   qd.biases_off[1] = rl.k_proj->biases_offset;   qd.n_rows[1] = KV_dim;
+                    qd.data_off[2] = rl.v_proj->data_offset;   qd.scales_off[2] = rl.v_proj->scales_offset;   qd.biases_off[2] = rl.v_proj->biases_offset;   qd.n_rows[2] = KV_dim;
+                    qd.data_off[3] = rl.gate_proj->data_offset; qd.scales_off[3] = rl.gate_proj->scales_offset; qd.biases_off[3] = rl.gate_proj->biases_offset; qd.n_rows[3] = cfg.num_attention_heads;
+                    qd.K = H;
+                    qd.group_shift = (rl.q_proj->dtype == DType::Q4_G32) ? 2 : 3;
+                    int total_rows = Q_dim + KV_dim + KV_dim + cfg.num_attention_heads;
+                    [enc setComputePipelineState:as_pso(psos_.gemv_q4_m1_qkvg)];
+                    [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:dwbuf offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:3];
+                    [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:4];
+                    [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:5];
+                    [enc setBytes:&qd length:sizeof(qd) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(total_rows / 8, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    encode_linear((__bridge void*)enc, rl.q_proj,
+                                  norm_buf_, 0, q_buf_, 0, T, Q_dim, H, false);
+                    encode_linear((__bridge void*)enc, rl.k_proj,
+                                  norm_buf_, 0, k_buf_, 0, T, KV_dim, H, false);
+                    encode_linear((__bridge void*)enc, rl.v_proj,
+                                  norm_buf_, 0, v_buf_, 0, T, KV_dim, H, false);
+                    encode_linear((__bridge void*)enc, rl.gate_proj,
+                                  norm_buf_, 0, gate_buf_, 0, T, cfg.num_attention_heads, H, true);
+                }
+                barrier();
 
                 AttnNormRopeParams nrp{};
                 nrp.T = T;
@@ -1584,8 +1965,8 @@ bool VoltronEngine::decode_step_sample(
                     [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
                     [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:1];
                     [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:2];
-                    [enc setBuffer:wbuf offset:rl.q_norm->data_offset atIndex:3];
-                    [enc setBuffer:wbuf offset:rl.k_norm->data_offset atIndex:4];
+                    [enc setBuffer:dwbuf offset:rl.q_norm->data_offset atIndex:3];
+                    [enc setBuffer:dwbuf offset:rl.k_norm->data_offset atIndex:4];
                     [enc setBuffer:mtl_buf(is_full ? rope_full_inv_freq_ : rope_swa_inv_freq_) offset:0 atIndex:5];
                     [enc setBuffer:mbuf offset:meta.pos_off atIndex:6];
                     [enc setBuffer:mbuf offset:meta.slots_off atIndex:7];
@@ -1600,6 +1981,7 @@ bool VoltronEngine::decode_step_sample(
                     [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads + cfg.num_key_value_heads, T, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
+                barrier();
 
                 AttnParams ap{};
                 ap.T = T;
@@ -1635,6 +2017,7 @@ bool VoltronEngine::decode_step_sample(
                         [enc setBytes:&ap length:sizeof(ap) atIndex:11];
                         [enc dispatchThreadgroups:MTLSizeMake(n_splits, cfg.num_attention_heads, B)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        barrier();
 
                         [enc setComputePipelineState:as_pso(psos_.attn_full_splitk_reduce)];
                         [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:0];
@@ -1674,155 +2057,199 @@ bool VoltronEngine::decode_step_sample(
                     [enc dispatchThreadgroups:MTLSizeMake(B, cfg.num_attention_heads, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
+                barrier();
 
                 encode_linear((__bridge void*)enc, rl.o_proj,
                               attn_out_buf_, 0, mlp_out_buf_, 0, T, H, Q_dim, false);
+                barrier();
             }
 
-            // Sandwich post_operator_norm + residual add
+            // FUSED post_operator_norm + residual add + pre-FFN RMSNorm!
             {
-                [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
+                [enc setComputePipelineState:as_pso(psos_.rms_norm_res_add_norm_bf16)];
                 [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                 [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
-                [enc setBuffer:wbuf offset:rl.post_operator_norm->data_offset atIndex:2];
-                [enc setBytes:&H length:sizeof(H) atIndex:3];
-                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                [enc setBuffer:dwbuf offset:rl.post_operator_norm->data_offset atIndex:2];
+                [enc setBuffer:dwbuf offset:rl.ffn_norm->data_offset atIndex:3];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:4];
+                [enc setBytes:&H length:sizeof(H) atIndex:5];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:6];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-
-            // Pre-FFN RMSNorm + SwiGLU MLP + post_ffn_norm residual
-            {
-                [enc setComputePipelineState:as_pso(psos_.rms_norm_bf16)];
-                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:wbuf offset:rl.ffn_norm->data_offset atIndex:1];
-                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
-                [enc setBytes:&H length:sizeof(H) atIndex:3];
-                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
+            barrier();
 
             encode_swiglu_up_gate((__bridge void*)enc, rl.w1, rl.w3,
-                                  norm_buf_, mlp_gate_buf_, T, inter, H);
-            encode_linear((__bridge void*)enc, rl.w2,
-                          mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+                                  norm_buf_, mlp_gate_buf_, T, inter, H, false);
+            barrier();
 
-            {
-                [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
-                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
-                [enc setBuffer:wbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
-                [enc setBytes:&H length:sizeof(H) atIndex:3];
-                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-
-            // Domain-Gated N-gram Injection
             const int ng_idx = layer_to_ngram_[l];
-            if (opts_.enable_ngram && ng_idx >= 0) {
+            const bool has_ng = opts_.enable_ngram && ng_idx >= 0 && resolved_ngrams_[ng_idx].table != nullptr;
+
+            if (has_ng) {
                 const auto& nc = cfg.ngram_configs[ng_idx];
                 const auto& rn = resolved_ngrams_[ng_idx];
-                if (rn.table) {
-                    const bool is_i8 = (rn.table->dtype == DType::INT8_ROW);
+                const bool is_i8 = (rn.table->dtype == DType::INT8_ROW);
 
-                    NgramHashParams hp{};
-                    hp.T = T;
-                    hp.B_seqs = B;
-                    hp.ngram_idx = ng_idx;
-                    hp.num_ngram = static_cast<int>(cfg.ngram_configs.size());
-                    hp.n_heads = nc.n_heads();
-                    hp.heads_per_ngram = nc.heads_per_ngram;
-                    hp.head_dim = nc.head_dim();
-                    hp.embed_dim = nc.embed_dim;
-                    hp.eos_token_id = nc.eos_token_id;
-                    hp.pad_token_id = nc.pad_token_id;
-                    hp.is_int8_row = is_i8 ? 1 : 0;
+                NgramHashParams hp{};
+                hp.T = T;
+                hp.B_seqs = B;
+                hp.ngram_idx = ng_idx;
+                hp.num_ngram = static_cast<int>(cfg.ngram_configs.size());
+                hp.n_heads = nc.n_heads();
+                hp.heads_per_ngram = nc.heads_per_ngram;
+                hp.head_dim = nc.head_dim();
+                hp.embed_dim = nc.embed_dim;
+                hp.eos_token_id = nc.eos_token_id;
+                hp.pad_token_id = nc.pad_token_id;
+                hp.is_int8_row = is_i8 ? 1 : 0;
 
-                    {
-                        [enc setComputePipelineState:as_pso(psos_.ngram_hash_lookup)];
-                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
-                        [enc setBuffer:mbuf offset:meta.tok_seq_off atIndex:1];
-                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
-                        [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:3];
-                        [enc setBuffer:wbuf offset:rn.multipliers->data_offset atIndex:4];
-                        [enc setBuffer:wbuf offset:rn.vocab_sizes->data_offset atIndex:5];
-                        [enc setBuffer:wbuf offset:rn.head_offsets->data_offset atIndex:6];
-                        [enc setBuffer:wbuf offset:rn.table->data_offset atIndex:7];
-                        [enc setBuffer:wbuf offset:rn.table->data_offset atIndex:8];
-                        [enc setBuffer:wbuf offset:(is_i8 ? rn.table->scales_offset : rn.table->data_offset) atIndex:9];
-                        [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:10];
-                        [enc setBytes:&hp length:sizeof(hp) atIndex:11];
-                        [enc dispatchThreadgroups:MTLSizeMake(hp.n_heads, T, 1)
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    }
-                    {
-                        [enc setComputePipelineState:as_pso(psos_.ngram_update_tok_hist)];
-                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
-                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:1];
-                        [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:2];
-                        [enc setBytes:&hp.ngram_idx length:sizeof(hp.ngram_idx) atIndex:3];
-                        [enc setBytes:&hp.num_ngram length:sizeof(hp.num_ngram) atIndex:4];
-                        [enc setBytes:&B length:sizeof(B) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                    }
+                // Concurrent wave 1: w2 + ngram_hash_lookup (disjoint buffers!)
+                encode_linear((__bridge void*)enc, rl.w2,
+                              mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+                {
+                    [enc setComputePipelineState:as_pso(psos_.ngram_hash_lookup)];
+                    [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.tok_seq_off atIndex:1];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
+                    [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:3];
+                    [enc setBuffer:wbuf offset:rn.multipliers->data_offset atIndex:4];
+                    [enc setBuffer:wbuf offset:rn.vocab_sizes->data_offset atIndex:5];
+                    [enc setBuffer:wbuf offset:rn.head_offsets->data_offset atIndex:6];
+                    [enc setBuffer:wbuf offset:rn.table->data_offset atIndex:7];
+                    [enc setBuffer:wbuf offset:rn.table->data_offset atIndex:8];
+                    [enc setBuffer:wbuf offset:(is_i8 ? rn.table->scales_offset : rn.table->data_offset) atIndex:9];
+                    [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:10];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(hp.n_heads, T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                barrier();
 
+                // Concurrent wave 2: post_ffn_norm_add + ngram_update_tok_hist + key_proj + value_proj!
+                {
+                    [enc setComputePipelineState:as_pso(psos_.rms_norm_residual_add_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:dwbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
+                    [enc setBytes:&H length:sizeof(H) atIndex:3];
+                    [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                    [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                {
+                    [enc setComputePipelineState:as_pso(psos_.ngram_update_tok_hist)];
+                    [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:1];
+                    [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:2];
+                    [enc setBytes:&hp.ngram_idx length:sizeof(hp.ngram_idx) atIndex:3];
+                    [enc setBytes:&hp.num_ngram length:sizeof(hp.num_ngram) atIndex:4];
+                    [enc setBytes:&B length:sizeof(B) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                }
+                if (T == 1 && (rn.key_proj->dtype == DType::Q4_G64 || rn.key_proj->dtype == DType::Q4_G32) &&
+                    rn.value_proj->dtype == rn.key_proj->dtype && (H % 8 == 0)) {
+                    PairQ4Desc pd{};
+                    pd.data_off[0] = rn.key_proj->data_offset;   pd.scales_off[0] = rn.key_proj->scales_offset;   pd.biases_off[0] = rn.key_proj->biases_offset;   pd.n_rows[0] = H;
+                    pd.data_off[1] = rn.value_proj->data_offset; pd.scales_off[1] = rn.value_proj->scales_offset; pd.biases_off[1] = rn.value_proj->biases_offset; pd.n_rows[1] = H;
+                    pd.K = nc.embed_dim;
+                    pd.group_shift = (rn.key_proj->dtype == DType::Q4_G32) ? 2 : 3;
+                    [enc setComputePipelineState:as_pso(psos_.gemv_q4_m1_pair)];
+                    [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:dwbuf offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:3];
+                    [enc setBytes:&pd length:sizeof(pd) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((2 * H) / 8, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
                     encode_linear((__bridge void*)enc, rn.key_proj,
                                   ngram_emb_buf_, 0, ngram_k_buf_, 0, T, H, nc.embed_dim, false);
                     encode_linear((__bridge void*)enc, rn.value_proj,
                                   ngram_emb_buf_, 0, ngram_v_buf_, 0, T, H, nc.embed_dim, false);
+                }
+                barrier();
 
-                    {
-                        NgramGateParams gp{T, H, nc.norm_eps, nc.pad_token_id, nc.use_domain_gate ? 1 : 0};
-                        [enc setComputePipelineState:as_pso(psos_.ngram_gate_scale_bf16)];
-                        [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                        [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:1];
-                        [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:2];
-                        [enc setBuffer:wbuf offset:rn.norm_key->data_offset atIndex:3];
-                        [enc setBuffer:wbuf offset:rn.norm_query->data_offset atIndex:4];
-                        [enc setBuffer:wbuf offset:rn.domain_norm->data_offset atIndex:5];
-                        [enc setBuffer:wbuf offset:rn.domain_gate_w->data_offset atIndex:6];
-                        [enc setBuffer:wbuf offset:rn.domain_gate_b->data_offset atIndex:7];
-                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:8];
-                        [enc setBytes:&gp length:sizeof(gp) atIndex:9];
-                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    }
-                    {
-                        NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
-                        [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
-                        [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-                        [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
-                        [enc setBuffer:wbuf offset:rn.conv_weight->data_offset atIndex:2];
-                        [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
-                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
-                        [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    }
+                {
+                    NgramGateParams gp{T, H, nc.norm_eps, nc.pad_token_id, nc.use_domain_gate ? 1 : 0};
+                    [enc setComputePipelineState:as_pso(psos_.ngram_gate_scale_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:dwbuf offset:rn.norm_key->data_offset atIndex:3];
+                    [enc setBuffer:dwbuf offset:rn.norm_query->data_offset atIndex:4];
+                    [enc setBuffer:dwbuf offset:rn.domain_norm->data_offset atIndex:5];
+                    [enc setBuffer:dwbuf offset:rn.domain_gate_w->data_offset atIndex:6];
+                    [enc setBuffer:dwbuf offset:rn.domain_gate_b->data_offset atIndex:7];
+                    [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:8];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                barrier();
+
+                {
+                    NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                    [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
+                    [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:dwbuf offset:rn.conv_weight->data_offset atIndex:2];
+                    [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
+                    [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                barrier();
+            } else {
+                encode_linear((__bridge void*)enc, rl.w2,
+                              mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+                barrier();
+
+                // FUSED post_ffn_norm + residual add + NEXT layer's pre-operator (or final!) RMSNorm!
+                const TensorEntry* next_norm_w = ((l + 1) < cfg.num_hidden_layers)
+                    ? resolved_layers_[l + 1].operator_norm
+                    : w_final_norm_;
+                [enc setComputePipelineState:as_pso(psos_.rms_norm_res_add_norm_bf16)];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                [enc setBuffer:dwbuf offset:rl.post_ffn_norm->data_offset atIndex:2];
+                [enc setBuffer:dwbuf offset:next_norm_w->data_offset atIndex:3];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:4];
+                [enc setBytes:&H length:sizeof(H) atIndex:5];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:6];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
+                if ((l + 1) < cfg.num_hidden_layers) {
+                    norm_ready = true;
+                } else {
+                    final_norm_ready = true;
                 }
             }
         }
 
-        // 3. Final RMSNorm (directly on all B decode rows in x_buf_ -> norm_buf_)
-        {
+        // 3. Final RMSNorm (skipped when fused into layer 23's post_ffn_norm!)
+        if (!final_norm_ready) {
             [enc setComputePipelineState:as_pso(psos_.rms_norm_bf16)];
             [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
-            [enc setBuffer:wbuf offset:w_final_norm_->data_offset atIndex:1];
+            [enc setBuffer:dwbuf offset:w_final_norm_->data_offset atIndex:1];
             [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
             [enc setBytes:&H length:sizeof(H) atIndex:3];
             [enc setBytes:&eps length:sizeof(eps) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
         }
 
         // 4. LM Head -> logits_buf_ [B, vocab_size] fp32
         encode_linear((__bridge void*)enc, w_lm_head_,
                       norm_buf_, 0, logits_buf_, 0, B, cfg.vocab_size, H, true);
+        barrier();
 
         // 5. Optional repetition penalty + GPU-side exact sampling in the SAME command buffer!
         const int vocab = cfg.vocab_size;
@@ -1834,9 +2261,33 @@ bool VoltronEngine::decode_step_sample(
             [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((max_rep + 255) / 256, B, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
         }
 
-        {
+        bool all_fast_greedy = true;
+        for (int b = 0; b < B; ++b) {
+            if (params[b].temperature > 1e-6f || params[b].return_logprobs) {
+                all_fast_greedy = false;
+                break;
+            }
+        }
+
+        if (all_fast_greedy) {
+            // Fast 2-stage parallel greedy argmax across 64 TGs/sequence!
+            [enc setComputePipelineState:as_pso(psos_.sample_argmax_pass1)];
+            [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
+            [enc setBuffer:mtl_buf(argmax_tmp_buf_) offset:0 atIndex:1];
+            [enc setBytes:&vocab length:sizeof(vocab) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(64, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+
+            [enc setComputePipelineState:as_pso(psos_.sample_argmax_pass2)];
+            [enc setBuffer:mtl_buf(argmax_tmp_buf_) offset:0 atIndex:0];
+            [enc setBuffer:mbuf offset:meta.sample_out_off atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
             [enc setComputePipelineState:as_pso(psos_.sample_logits_kernel)];
             [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
             [enc setBuffer:mbuf offset:meta.sample_params_off atIndex:1];

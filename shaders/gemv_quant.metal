@@ -358,6 +358,102 @@ kernel void gemv_q4_m1_fp32(
     gemv_q4_m1_impl<float>(X, W_data, W_scales, W_biases, Y, N, K, group_shift, tgid, lane, sg);
 }
 
+// Horizontally fused M = 1 Q4 Q+K+V+Gate projection (1 dispatch instead of 4!)
+// All 4 weights live in the same compact dense weight buffer at 256B-aligned offsets.
+// Eliminates 33 serial GPU drains + gate_proj's 2-TG stall across 11 attention layers!
+struct QkvgQ4Desc {
+    ulong data_off[4];
+    ulong scales_off[4];
+    ulong biases_off[4];
+    int   n_rows[4]; // Q (2048), K (512), V (512), Gate (16) - each multiple of 8!
+    int   K;
+    int   group_shift;
+};
+
+kernel void gemv_q4_m1_qkvg(
+    device const bfloat* X           [[buffer(0)]],
+    device const uchar* W_base       [[buffer(1)]],
+    device bfloat* Q_out             [[buffer(2)]],
+    device bfloat* K_out             [[buffer(3)]],
+    device bfloat* V_out             [[buffer(4)]],
+    device float*  G_out             [[buffer(5)]],
+    constant QkvgQ4Desc& d           [[buffer(6)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    int g_row = int(tgid) * 8;
+    int m_idx = 0;
+    int local_tg = int(tgid);
+    int n0 = d.n_rows[0];
+    int n1 = n0 + d.n_rows[1];
+    int n2 = n1 + d.n_rows[2];
+    if (g_row < n0) {
+        m_idx = 0;
+        local_tg = g_row >> 3;
+    } else if (g_row < n1) {
+        m_idx = 1;
+        local_tg = (g_row - n0) >> 3;
+    } else if (g_row < n2) {
+        m_idx = 2;
+        local_tg = (g_row - n1) >> 3;
+    } else {
+        m_idx = 3;
+        local_tg = (g_row - n2) >> 3;
+    }
+
+    device const uchar* wd = W_base + d.data_off[m_idx];
+    device const half*  ws = reinterpret_cast<device const half*>(W_base + d.scales_off[m_idx]);
+    device const half*  wb = reinterpret_cast<device const half*>(W_base + d.biases_off[m_idx]);
+    int N = d.n_rows[m_idx];
+
+    if (m_idx == 0) {
+        gemv_q4_m1_impl<bfloat>(X, wd, ws, wb, Q_out, N, d.K, d.group_shift, uint(local_tg), lane, sg);
+    } else if (m_idx == 1) {
+        gemv_q4_m1_impl<bfloat>(X, wd, ws, wb, K_out, N, d.K, d.group_shift, uint(local_tg), lane, sg);
+    } else if (m_idx == 2) {
+        gemv_q4_m1_impl<bfloat>(X, wd, ws, wb, V_out, N, d.K, d.group_shift, uint(local_tg), lane, sg);
+    } else {
+        gemv_q4_m1_impl<float>(X, wd, ws, wb, G_out, N, d.K, d.group_shift, uint(local_tg), lane, sg);
+    }
+}
+
+// Horizontally fused M = 1 Q4 Pair projection (N-gram key_proj + value_proj in 1 dispatch!)
+struct PairQ4Desc {
+    ulong data_off[2];
+    ulong scales_off[2];
+    ulong biases_off[2];
+    int   n_rows[2]; // each multiple of 8
+    int   K;
+    int   group_shift;
+};
+
+kernel void gemv_q4_m1_pair(
+    device const bfloat* X           [[buffer(0)]],
+    device const uchar* W_base       [[buffer(1)]],
+    device bfloat* Y0                [[buffer(2)]],
+    device bfloat* Y1                [[buffer(3)]],
+    constant PairQ4Desc& d           [[buffer(4)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    int g_row = int(tgid) * 8;
+    int m_idx = (g_row < d.n_rows[0]) ? 0 : 1;
+    int local_tg = (m_idx == 0) ? (g_row >> 3) : ((g_row - d.n_rows[0]) >> 3);
+
+    device const uchar* wd = W_base + d.data_off[m_idx];
+    device const half*  ws = reinterpret_cast<device const half*>(W_base + d.scales_off[m_idx]);
+    device const half*  wb = reinterpret_cast<device const half*>(W_base + d.biases_off[m_idx]);
+    int N = d.n_rows[m_idx];
+
+    if (m_idx == 0) {
+        gemv_q4_m1_impl<bfloat>(X, wd, ws, wb, Y0, N, d.K, d.group_shift, uint(local_tg), lane, sg);
+    } else {
+        gemv_q4_m1_impl<bfloat>(X, wd, ws, wb, Y1, N, d.K, d.group_shift, uint(local_tg), lane, sg);
+    }
+}
+
 // Q4_G64 / Q4_G32: Small-M (1..8)
 kernel void gemv_q4_bf16(
     device const bfloat* X           [[buffer(0)]],

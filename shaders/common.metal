@@ -238,6 +238,93 @@ kernel void rms_norm_residual_add_bf16(
     }
 }
 
+// Fused sandwich post-norm + residual add + NEXT pre-RMSNorm in ONE kernel!
+// Eliminates 42 dispatches, 42 barriers, and 42 round-trips to x_buf_ per token!
+// Exact BF16 rounding matches (rms_norm_residual_add_bf16 + rms_norm_bf16) bit-for-bit!
+// Grid: (T, 1, 1), TG: (256, 1, 1)
+kernel void rms_norm_res_add_norm_bf16(
+    device bfloat* x                 [[buffer(0)]], // in/out residual stream [T, H]
+    device const bfloat* op_out      [[buffer(1)]], // operator / FFN output [T, H]
+    device const bfloat* post_w      [[buffer(2)]], // post_operator_norm / post_ffn_norm [H]
+    device const bfloat* next_w      [[buffer(3)]], // next ffn_norm / operator_norm / final_norm [H]
+    device bfloat* norm_out          [[buffer(4)]], // normalized output for next block [T, H]
+    constant int& hidden             [[buffer(5)]],
+    constant float& eps              [[buffer(6)]],
+    constant int& use_post_norm      [[buffer(7)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sg_sums[8];
+    ulong row_off = ulong(tgid) * ulong(hidden);
+    device bfloat* xr = x + row_off;
+    device const bfloat* opr = op_out + row_off;
+    device bfloat* nr = norm_out + row_off;
+
+    float inv_rms_post = 1.0f;
+    if (use_post_norm) {
+        float sum_sq = 0.0f;
+        for (int i = int(tid) * 4; i < hidden; i += 256 * 4) {
+            float4 vf = float4(*reinterpret_cast<device const bfloat4*>(opr + i));
+            sum_sq += dot(vf, vf);
+        }
+        sum_sq = simd_sum(sum_sq);
+        if (lane == 0) sg_sums[sg] = sum_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float tot = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
+            if (lane == 0) sg_sums[0] = rsqrt(tot / float(hidden) + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms_post = sg_sums[0];
+    }
+
+    // Pass 2: update residual x in-place AND accumulate sum_sq for next RMSNorm!
+    // For hidden == 2048, each thread owns exactly 2 bfloat4s (8 elements) -> keep in registers!
+    bfloat4 x_cache0 = bfloat4(bfloat(0.0f));
+    bfloat4 x_cache1 = bfloat4(bfloat(0.0f));
+    float next_sum_sq = 0.0f;
+    int iter = 0;
+    for (int i = int(tid) * 4; i < hidden; i += 256 * 4, ++iter) {
+        bfloat4 ov = *reinterpret_cast<device const bfloat4*>(opr + i);
+        bfloat4 xv = *reinterpret_cast<device const bfloat4*>(xr + i);
+        bfloat4 added;
+        if (use_post_norm) {
+            bfloat4 w = *reinterpret_cast<device const bfloat4*>(post_w + i);
+            bfloat4 normed = bfloat4(float4(ov) * inv_rms_post);
+            bfloat4 scaled = bfloat4(float4(w) * float4(normed));
+            added = bfloat4(float4(xv) + float4(scaled));
+        } else {
+            added = bfloat4(float4(xv) + float4(ov));
+        }
+        *reinterpret_cast<device bfloat4*>(xr + i) = added;
+        float4 af = float4(added);
+        next_sum_sq += dot(af, af);
+        if (iter == 0) x_cache0 = added;
+        else if (iter == 1) x_cache1 = added;
+    }
+
+    next_sum_sq = simd_sum(next_sum_sq);
+    if (lane == 0) sg_sums[sg] = next_sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float tot = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
+        if (lane == 0) sg_sums[0] = rsqrt(tot / float(hidden) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms_next = sg_sums[0];
+
+    // Pass 3: write norm_out directly from registers (no reload of x for hidden <= 2048!)
+    iter = 0;
+    for (int i = int(tid) * 4; i < hidden; i += 256 * 4, ++iter) {
+        bfloat4 v = (iter == 0) ? x_cache0 : ((iter == 1) ? x_cache1 : *reinterpret_cast<device const bfloat4*>(xr + i));
+        bfloat4 w = *reinterpret_cast<device const bfloat4*>(next_w + i);
+        bfloat4 normed = bfloat4(float4(v) * inv_rms_next);
+        *reinterpret_cast<device bfloat4*>(nr + i) = bfloat4(float4(w) * float4(normed));
+    }
+}
+
 // Fused gather + final RMSNorm for logit rows only:
 // out[i, :] = RMSNorm(x[logit_indices[i], :], weight, eps)
 // Grid: (num_logits, 1, 1), TG: (256, 1, 1)
