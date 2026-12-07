@@ -491,17 +491,22 @@ kernel void attn_full_prefill_m4(
     device const half* v_scales_fp8  [[buffer(10)]],
     device bfloat* attn_out          [[buffer(11)]],
     constant M4AttnParams& p         [[buffer(12)]],
-    uint2 tgid                       [[threadgroup_position_in_grid]],
+    device const SeqSpan* spans      [[buffer(13)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int tok_base = int(tgid.x) * 8;
+    int b = int(tgid.z);
+    if (b >= p.B_seqs) return;
+    SeqSpan sp = spans[b];
+    int span_end = sp.tok_start + sp.tok_count;
+    int tok_base = sp.tok_start + int(tgid.x) * 8;
     int kvh      = int(tgid.y);
-    if (tok_base >= p.T || kvh >= p.num_kv_heads) return;
+    if (tok_base >= span_end || kvh >= p.num_kv_heads) return;
 
-    int tok_end = min(p.T, tok_base + 8);
-    int slot = seq_slots[tok_base];
+    int tok_end = min(span_end, tok_base + 8);
+    int slot = sp.slot_id;
     int max_kv_len = positions[tok_end - 1] + 1;
     int qh0 = kvh * 4;
 
@@ -522,7 +527,7 @@ kernel void attn_full_prefill_m4(
         int dv = idx & 31;
         int tok = tok_base + (r >> 2);
         int qh = qh0 + (r & 3);
-        if (tok < p.T) {
+        if (tok < span_end) {
             ulong off = (ulong(tok) * ulong(p.num_q_heads) + ulong(qh)) * 128ul + ulong(dv * 4);
             q_dst[idx] = half4(float4(*reinterpret_cast<device const bfloat4*>(q_buf + off)));
         } else {
@@ -533,8 +538,8 @@ kernel void attn_full_prefill_m4(
         int r = int(tid);
         int tok = tok_base + (r >> 2);
         int qh = qh0 + (r & 3);
-        row_pos[r]     = (tok < p.T) ? positions[tok] : -1;
-        row_gate[r]    = (tok < p.T) ? sigmoid_f32(gate_buf[ulong(tok) * ulong(p.num_q_heads) + ulong(qh)]) : 0.0f;
+        row_pos[r]     = (tok < span_end) ? positions[tok] : -1;
+        row_gate[r]    = (tok < span_end) ? sigmoid_f32(gate_buf[ulong(tok) * ulong(p.num_q_heads) + ulong(qh)]) : 0.0f;
         row_m[r]       = -INFINITY;
         row_l[r]       = 0.0f;
         row_rescale[r] = 0.0f;
@@ -659,7 +664,7 @@ kernel void attn_full_prefill_m4(
             int d = int(idx[0]);
             int r = int(idx[1]);
             int tok = tok_base + (r >> 2);
-            if (tok < p.T) {
+            if (tok < span_end) {
                 int qh = qh0 + (r & 3);
                 float l_val = row_l[r];
                 float out_v = (l_val > 0.0f) ? (accO[i] * (row_gate[r] / l_val)) : 0.0f;

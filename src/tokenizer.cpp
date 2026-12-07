@@ -460,14 +460,20 @@ std::string render_calls(const JsonValue& calls) {
         if (!out.empty()) out += "\n\n";
         const auto& function = tool_function(call);
         const auto& args = get(function, "arguments");
+        JsonValue parsed_args;
+        const JsonValue* arg_map = &args;
         if (args.is_string()) {
             Text stripped = trim(args.sval);
             if (!stripped.empty() && stripped != "{}" && stripped != "null") {
-                throw std::invalid_argument("Tool call arguments must be a mapping");
+                std::string perr;
+                if (!json_parse(std::string(stripped), parsed_args, perr) || !parsed_args.is_object()) {
+                    throw std::invalid_argument("Tool call arguments must be a mapping");
+                }
+                arg_map = &parsed_args;
             }
         }
         out += "<tool_call>\n<function=" + get(function, "name").sval + ">\n";
-        for (const auto& [key, value] : args.obj) {
+        for (const auto& [key, value] : arg_map->obj) {
             out += "<parameter=" + key + ">\n";
             out += value.is_string() ? value.sval : template_json(value);
             out += "\n</parameter>\n";

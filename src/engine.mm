@@ -1468,6 +1468,9 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                 if (is_full) {
                     const bool use_splitk = (batch.is_pure_decode || (record_spec_trace && T <= opts_.max_batch_size)) &&
                                             (max_pos + 1) >= 256;
+                    const bool use_m4_prefill = !batch.is_pure_decode && !record_spec_trace &&
+                        (psos_.attn_full_prefill_m4 != nullptr) && (cfg.head_dim == 128) &&
+                        (kv_.page_size() == 16) && (cfg.num_attention_heads == cfg.num_key_value_heads * 4);
                     const bool use_tiled_prefill = !batch.is_pure_decode && !record_spec_trace &&
                         (B == 1) && (T >= 16) && (cfg.head_dim == 128) && (kv_.page_size() == 16) &&
                         (cfg.num_attention_heads == cfg.num_key_value_heads * 4);
@@ -1499,7 +1502,13 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBytes:&ap length:sizeof(ap) atIndex:3];
                         [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    } else if (use_tiled_prefill && psos_.attn_full_prefill_m4) {
+                    } else if (use_m4_prefill) {
+                        int max_span_toks = 0;
+                        const auto* sp_cpu = reinterpret_cast<const SeqSpan*>(
+                            static_cast<const uint8_t*>(meta_buf_.cpu_ptr) + meta.spans_off);
+                        for (int b = 0; b < B; ++b) {
+                            max_span_toks = std::max(max_span_toks, sp_cpu[b].tok_count);
+                        }
                         [enc setComputePipelineState:as_pso(psos_.attn_full_prefill_m4)];
                         [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
                         [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
@@ -1514,7 +1523,8 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:10];
                         [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:11];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:12];
-                        [enc dispatchThreadgroups:MTLSizeMake((T + 7) / 8, cfg.num_key_value_heads, 1)
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:13];
+                        [enc dispatchThreadgroups:MTLSizeMake((max_span_toks + 7) / 8, cfg.num_key_value_heads, B)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else if (use_tiled_prefill) {
                         [enc setComputePipelineState:as_pso(psos_.attn_full_prefill_gqa)];
