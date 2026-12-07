@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Portable macOS GPU mutex serializer (no flock required; atomic mkdir lock with stale-PID cleanup)
 set -euo pipefail
-LOCKDIR="${VOLTRON_GPU_LOCK:-/Users/shadmehr/voltron-engine/.gpu.lock}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCKDIR="${VOLTRON_GPU_LOCK:-$(dirname "$SCRIPT_DIR")/.gpu.lock}"
 PIDFILE="$LOCKDIR/pid"
 cleanup() { rm -rf "$LOCKDIR" 2>/dev/null || true; }
 while ! mkdir "$LOCKDIR" 2>/dev/null; do

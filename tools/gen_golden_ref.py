@@ -8,8 +8,8 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL_DIR = "/Users/shadmehr/.cache/voltron-models/voltron-1.2-mini"
-OUT_DIR = "/Users/shadmehr/voltron-engine/benchmarks/golden_ref"
+MODEL_DIR = os.environ.get("VOLTRON_MODEL_DIR", os.path.expanduser("~/.cache/voltron-models/voltron-1.2-mini"))
+OUT_DIR = os.environ.get("VOLTRON_GOLDEN_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "benchmarks", "golden_ref"))
 os.makedirs(OUT_DIR, exist_ok=True)
 
 sys.path.insert(0, MODEL_DIR)

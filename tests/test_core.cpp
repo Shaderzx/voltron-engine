@@ -66,11 +66,15 @@ void test_json(const fs::path& tokenizer_path) {
         std::string error;
         require(!json_parse(text, old, error) && !error.empty() && old.ival == 7, "accepted invalid JSON");
     }
-    const auto start = std::chrono::steady_clock::now();
-    auto tokenizer = read(tokenizer_path);
-    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
-    require(!item(item(tokenizer, "model"), "merges").arr.empty(), "parsed tokenizer model");
-    std::cout << "JSON unit cases passed. Tokenizer JSON parsed in " << elapsed.count() << " ms\n";
+    if (fs::exists(tokenizer_path)) {
+        const auto start = std::chrono::steady_clock::now();
+        auto tokenizer = read(tokenizer_path);
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+        require(!item(item(tokenizer, "model"), "merges").arr.empty(), "parsed tokenizer model");
+        std::cout << "JSON unit cases passed. Tokenizer JSON parsed in " << elapsed.count() << " ms\n";
+    } else {
+        std::cout << "JSON unit cases passed.\n";
+    }
 }
 
 std::vector<int32_t> ids_for(const JsonValue& values) {
@@ -281,16 +285,29 @@ int main(int argc, char** argv) {
                       << "       test_core --compare-tokenizer TOKENIZER FIXTURE_JSON\n";
             return 2;
         }
+        const bool explicit_paths = (argc >= 3);
         const fs::path default_model = fs::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".cache/voltron-models";
         const fs::path tokenizer_path = argc >= 3 ? fs::path(argv[1]) : default_model / "voltron-1.2-mini/tokenizer.json";
         const fs::path vbin = argc >= 3 ? fs::path(argv[2]) : default_model / "voltron-1.2-mini-bf16.vbin";
         const fs::path golden = argc == 4 ? fs::path(argv[3]) : "benchmarks/golden_ref/golden_ref.json";
         test_json(tokenizer_path);
-        load_tokenizer(tokenizer, tokenizer_path);
-        test_chat_and_response(tokenizer);
-        auto reference = read(golden);
-        compare_tokenizer(tokenizer, reference);
-        test_weights(vbin, tokenizer_path.parent_path(), reference);
+        if (explicit_paths || fs::exists(tokenizer_path)) {
+            load_tokenizer(tokenizer, tokenizer_path);
+            test_chat_and_response(tokenizer);
+        } else {
+            std::cout << "[skip] tokenizer fixture not found at " << tokenizer_path << "\n";
+        }
+        if (argc == 4 || (fs::exists(golden) && fs::exists(tokenizer_path))) {
+            auto reference = read(golden);
+            compare_tokenizer(tokenizer, reference);
+            if (explicit_paths || fs::exists(vbin)) {
+                test_weights(vbin, tokenizer_path.parent_path(), reference);
+            } else {
+                std::cout << "[skip] BF16 VBIN fixture not found at " << vbin << "\n";
+            }
+        } else {
+            std::cout << "[skip] golden parity fixture not found at " << golden << "\n";
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
