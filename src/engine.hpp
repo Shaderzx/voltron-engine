@@ -107,6 +107,7 @@ private:
 
     // Reusable scratch buffers (sized for max_tokens_per_batch = max(prefill_chunk, max_batch * (spec_k+1)))
     int max_tokens_ = 1024;
+    int max_logit_rows_ = 0;
     MetalBufferHandle x_buf_;         // [max_tokens, hidden] bf16
     MetalBufferHandle norm_buf_;      // [max_tokens, hidden] bf16
     MetalBufferHandle q_buf_;         // [max_tokens, 2048] bf16

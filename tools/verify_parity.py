@@ -144,11 +144,11 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
     dump = read_json(output)
     results.equal_ids("prompt IDs", dump["prompt_ids"], ids)
 
-    # Check exact greedy IDs; only an exact 0.0-margin PyTorch BF16 tie recorded in greedy_ties
-    # is accepted at the first divergence step, and we still verify full teacher-forced logits
-    # at both the tie step and the late step.
+    # Check exact greedy IDs; an exact 0.0-margin PyTorch BF16 tie at the first divergence step
+    # is accepted ONLY when directly verified against the full golden .npy logit array (never
+    # trusting JSON metadata alone), and we still verify full teacher-forced logits at both the
+    # tie step and the late step.
     actual_gen = dump["greedy_ids"]
-    ties = reference.get("greedy_ties") or {}
     tie_step_verified = None
     if actual_gen == generated:
         results.equal_ids("greedy IDs", actual_gen, generated)
@@ -157,16 +157,26 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
             (i for i, (got, want) in enumerate(zip(actual_gen, generated)) if got != want),
             min(len(actual_gen), len(generated)),
         )
-        tied_ids = ties.get(str(first_diff))
-        if (first_diff < len(actual_gen) and first_diff < len(generated)
-                and tied_ids and actual_gen[first_diff] in tied_ids and generated[first_diff] in tied_ids):
-            tie_step_verified = first_diff
-            results.check(
-                "greedy IDs", True,
-                f"exact prefix {first_diff}/{len(generated)}; token {first_diff} is an exact 0.0-margin "
-                f"PyTorch BF16 tie {tied_ids} (got {actual_gen[first_diff]}, PyTorch picked {generated[first_diff]})",
-            )
-        else:
+        tie_full_path = golden_dir / f"logits{first_diff}_{mode}_{name}.npy"
+        verified_tie = False
+        if first_diff < len(actual_gen) and first_diff < len(generated) and tie_full_path.is_file():
+            tie_golden = np.load(tie_full_path, allow_pickle=False)
+            got_id = actual_gen[first_diff]
+            want_id = generated[first_diff]
+            if (tie_golden.ndim == 1 and 0 <= got_id < tie_golden.size and 0 <= want_id < tie_golden.size
+                    and np.isfinite(tie_golden).all()):
+                peak_val = np.max(tie_golden)
+                if tie_golden[got_id] == peak_val and tie_golden[want_id] == peak_val:
+                    verified_tie = True
+                    tie_step_verified = first_diff
+                    maxima = np.flatnonzero(tie_golden == peak_val).tolist()
+                    results.check(
+                        "greedy IDs", True,
+                        f"exact prefix {first_diff}/{len(generated)}; token {first_diff} verified exact 0.0-margin "
+                        f"tie in {tie_full_path.name} (maxima={maxima} at {float(peak_val):.6g}; "
+                        f"got {got_id}, PyTorch picked {want_id})",
+                    )
+        if not verified_tie:
             results.equal_ids("greedy IDs", actual_gen, generated)
 
     compare_layers(dump, reference, mode, args, results)
@@ -185,8 +195,12 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
         reference["step0_top16_ids"], reference["step0_top16_vals"],
         require_full=(name in ("math_nothink", "math_think")),
     )
-    if reference.get("step1_top16"):
-        top = reference["step1_top16"]
+    step1_ref = reference.get("step1_top16")
+    if step1_ref is None:
+        if len(generated) > 1 or name in ("math_nothink", "math_think"):
+            raise ValueError(f"{mode}/{name}: missing required step1_top16 golden reference")
+    else:
+        top = step1_ref
         first = generated[0]
         if "step1_logits_file" in dump and dump["greedy_ids"][:1] == [first]:
             step1 = read_logits(output, dump, "step1_logits_file")

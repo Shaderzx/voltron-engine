@@ -664,19 +664,20 @@ bool VoltronEngine::alloc_scratch(std::string& err) {
     ngram_v_buf_  = metal_.alloc_private(T * H * 2);
     ngram_out_buf_= metal_.alloc_private(T * H * 2);
 
-    const size_t max_logit_rows = static_cast<size_t>(std::max({opts_.max_batch_size, opts_.spec_draft_tokens + 1, 16}));
+    // O(1) Speculative decoding trace buffers (shared for instant ~3 us rollback memcpy)
+    spec_trace_cap_ = std::max(17, opts_.spec_draft_tokens + 2);
+    max_logit_rows_ = std::max({opts_.max_batch_size, spec_trace_cap_, 16});
+    const size_t max_logit_rows = static_cast<size_t>(max_logit_rows_);
     logits_buf_   = metal_.alloc_shared(max_logit_rows * size_t(cfg.vocab_size) * sizeof(float));
 
-    const size_t split_bytes = size_t(opts_.max_batch_size) * size_t(cfg.num_attention_heads) *
+    const size_t split_bytes = max_logit_rows * size_t(cfg.num_attention_heads) *
                                size_t(MAX_ATTN_SPLITS) * size_t(SPLIT_STRIDE_F) * sizeof(float);
     attn_split_buf_ = metal_.alloc_private(split_bytes);
 
-    // 8 MB shared metadata staging buffer (tokens, positions, spans, sampling params, rep penalty history)
+    // 8 MB initial shared metadata staging buffer (grows dynamically if needed for large rep-penalty batches)
     meta_buf_ = metal_.alloc_shared(8 * 1024 * 1024);
-    argmax_tmp_buf_ = metal_.alloc_private(size_t(opts_.max_batch_size) * 64 * 8);
+    argmax_tmp_buf_ = metal_.alloc_private(max_logit_rows * 64 * 8);
 
-    // O(1) Speculative decoding trace buffers (shared for instant ~3 us rollback memcpy)
-    spec_trace_cap_ = std::max(17, opts_.spec_draft_tokens + 2);
     const size_t spec_conv_slot_bytes = size_t(std::max(1, cfg.num_conv_layers())) *
                                         size_t(cfg.hidden_size) * size_t(cfg.conv_L_cache) * sizeof(uint16_t);
     const size_t spec_ng_slot_bytes = size_t(std::max<size_t>(1, cfg.ngram_configs.size())) *
@@ -1132,6 +1133,7 @@ namespace {
 
 // Upload per-step metadata into meta_buf_ and page table into kv.page_table_buf
 StepMetaLayout upload_batch_meta(
+    MetalContext& metal,
     const BatchInput& batch,
     KVCacheManager& kv,
     MetalBufferHandle& meta_buf,
@@ -1178,30 +1180,74 @@ StepMetaLayout upload_batch_meta(
     std::vector<int32_t> rep_hist_packed;
     if (sample_params) {
         rep_spans.resize(S);
-        for (int s = 0; s < S; ++s) {
-            float rp = (*sample_params)[s].repetition_penalty;
-            rep_spans[s].hist_offset = static_cast<int32_t>(rep_hist_packed.size());
-            rep_spans[s].penalty = rp;
-            rep_spans[s].pad = 0;
-            if (rp != 1.0f) {
+        bool shared_spec_prefix = (B == 1 && S > 1 && L == S);
+        if (shared_spec_prefix) {
+            for (int s = 0; s < S; ++s) {
+                if (batch.logit_indices[s] != spans[0].tok_start + s) {
+                    shared_spec_prefix = false;
+                    break;
+                }
+            }
+        }
+        if (shared_spec_prefix) {
+            // Single sequence speculative verify: all S rows share one deduplicated history prefix,
+            // with row s extending [base_off, base_off + count_s) by at most one new token.
+            bool any_rp = false;
+            for (int s = 0; s < S; ++s) {
+                if ((*sample_params)[s].repetition_penalty != 1.0f) { any_rp = true; break; }
+            }
+            const int32_t base_off = static_cast<int32_t>(rep_hist_packed.size());
+            std::unordered_set<int32_t> seen;
+            if (any_rp) {
                 out_has_rep_penalty = true;
-                const int tok_idx = (s < L) ? batch.logit_indices[s] : spans[s].tok_start;
-                const int seq_idx = (S == B && L == 0) ? s : batch.token_seq_idx[tok_idx];
-                std::unordered_set<int32_t> seen;
-                const auto& hist = batch.seqs[seq_idx]->token_history;
-                const int tok_start = spans[seq_idx].tok_start;
-                seen.reserve(hist.size() + size_t(tok_idx - tok_start + 1));
+                const auto& hist = batch.seqs[0]->token_history;
+                seen.reserve(hist.size() + size_t(T));
                 for (int32_t id : hist) {
                     if (seen.insert(id).second) rep_hist_packed.push_back(id);
                 }
-                // Include cumulative input tokens up through tok_idx (matches plain decode & speculative prefix history!)
-                for (int t = tok_start; t <= tok_idx; ++t) {
-                    int32_t cur_tok = batch.token_ids[t];
-                    if (seen.insert(cur_tok).second) rep_hist_packed.push_back(cur_tok);
-                }
             }
-            rep_spans[s].hist_count = static_cast<int32_t>(rep_hist_packed.size()) - rep_spans[s].hist_offset;
-            out_max_rep_hist = std::max(out_max_rep_hist, rep_spans[s].hist_count);
+            for (int s = 0; s < S; ++s) {
+                float rp = (*sample_params)[s].repetition_penalty;
+                rep_spans[s].hist_offset = base_off;
+                rep_spans[s].penalty = rp;
+                rep_spans[s].pad = 0;
+                if (any_rp) {
+                    int32_t cur_tok = batch.token_ids[spans[0].tok_start + s];
+                    if (seen.insert(cur_tok).second) rep_hist_packed.push_back(cur_tok);
+                    rep_spans[s].hist_count = (rp != 1.0f)
+                        ? static_cast<int32_t>(rep_hist_packed.size()) - base_off
+                        : 0;
+                } else {
+                    rep_spans[s].hist_count = 0;
+                }
+                out_max_rep_hist = std::max(out_max_rep_hist, rep_spans[s].hist_count);
+            }
+        } else {
+            for (int s = 0; s < S; ++s) {
+                float rp = (*sample_params)[s].repetition_penalty;
+                rep_spans[s].hist_offset = static_cast<int32_t>(rep_hist_packed.size());
+                rep_spans[s].penalty = rp;
+                rep_spans[s].pad = 0;
+                if (rp != 1.0f) {
+                    out_has_rep_penalty = true;
+                    const int tok_idx = (s < L) ? batch.logit_indices[s] : spans[s].tok_start;
+                    const int seq_idx = (S == B && L == 0) ? s : batch.token_seq_idx[tok_idx];
+                    std::unordered_set<int32_t> seen;
+                    const auto& hist = batch.seqs[seq_idx]->token_history;
+                    const int tok_start = spans[seq_idx].tok_start;
+                    seen.reserve(hist.size() + size_t(tok_idx - tok_start + 1));
+                    for (int32_t id : hist) {
+                        if (seen.insert(id).second) rep_hist_packed.push_back(id);
+                    }
+                    // Include cumulative input tokens up through tok_idx (matches plain decode & speculative prefix history!)
+                    for (int t = tok_start; t <= tok_idx; ++t) {
+                        int32_t cur_tok = batch.token_ids[t];
+                        if (seen.insert(cur_tok).second) rep_hist_packed.push_back(cur_tok);
+                    }
+                }
+                rep_spans[s].hist_count = static_cast<int32_t>(rep_hist_packed.size()) - rep_spans[s].hist_offset;
+                out_max_rep_hist = std::max(out_max_rep_hist, rep_spans[s].hist_count);
+            }
         }
     }
 
@@ -1221,7 +1267,13 @@ StepMetaLayout upload_batch_meta(
     lay.total_bytes = off;
 
     if (lay.total_bytes > meta_buf.length) {
-        throw std::runtime_error("VoltronEngine: step metadata exceeds meta_buf capacity");
+        const size_t new_cap = align_up(std::max(meta_buf.length * 2, lay.total_bytes), 65536);
+        MetalBufferHandle grown = metal.alloc_shared(new_cap);
+        if (!grown.mtl_buffer) {
+            throw std::runtime_error("VoltronEngine: failed to grow step metadata buffer");
+        }
+        metal.free_buffer(meta_buf);
+        meta_buf = grown;
     }
 
     uint8_t* base = static_cast<uint8_t*>(meta_buf.cpu_ptr);
@@ -1271,7 +1323,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
         const int T = static_cast<int>(batch.token_ids.size());
         const int B = static_cast<int>(batch.seqs.size());
         const int num_logits = static_cast<int>(batch.logit_indices.size());
-        if (T <= 0 || B <= 0 || T > max_tokens_) return false;
+        if (T <= 0 || B <= 0 || T > max_tokens_ || num_logits > max_logit_rows_) return false;
         const bool gpu_sample = (sample_params && step_counters && out_samples);
         if (gpu_sample && (num_logits <= 0 ||
                            static_cast<int>(sample_params->size()) != num_logits ||
@@ -1281,7 +1333,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
 
         bool has_rep = false;
         int max_rep = 0;
-        StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_,
+        StepMetaLayout meta = upload_batch_meta(metal_, batch, kv_, meta_buf_,
                                                 gpu_sample ? sample_params : nullptr,
                                                 gpu_sample ? step_counters : nullptr,
                                                 has_rep, max_rep);
@@ -2030,7 +2082,7 @@ bool VoltronEngine::decode_step_sample(
 
         bool has_rep = false;
         int max_rep = 0;
-        StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_, &params, &step_counters, has_rep, max_rep);
+        StepMetaLayout meta = upload_batch_meta(metal_, batch, kv_, meta_buf_, &params, &step_counters, has_rep, max_rep);
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
         id<MTLBuffer> wbuf  = mtl_buf(weight_buf_);
