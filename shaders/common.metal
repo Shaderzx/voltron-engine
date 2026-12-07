@@ -69,20 +69,13 @@ inline uchar fp32_to_fp8_e4m3(float v) {
 }
 
 inline float fp8_e4m3_to_fp32(uchar bits) {
-    uint sign = (uint(bits) & 0x80u) << 24;
-    uint exp8 = (uint(bits) >> 3) & 0x0Fu;
-    uint mant8 = uint(bits) & 0x07u;
-    if (exp8 == 0u) {
-        if (mant8 == 0u) return as_type<float>(sign);
-        float val = float(mant8) * (1.0f / 512.0f);
-        return sign ? -val : val;
-    }
-    if (exp8 == 15u && mant8 == 7u) {
-        return NAN;
-    }
-    uint exp32 = (exp8 + 120u) << 23; // (exp8 - 7 + 127)
-    uint mant32 = mant8 << 20;
-    return as_type<float>(sign | exp32 | mant32);
+    uint u = uint(bits);
+    uint s = (u & 0x80u) << 24;
+    uint e = u & 0x7Fu;
+    float norm = as_type<float>(s | ((e + 0x3C0u) << 20));
+    float sub  = as_type<float>(s | as_type<uint>(float(e) * (1.0f / 512.0f)));
+    float v    = select(norm, sub, e < 8u);
+    return select(v, NAN, e == 0x7Fu);
 }
 
 // Deterministic 10-round Philox-4x32 matching src/spec_decode.cpp bit-for-bit

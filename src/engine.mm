@@ -496,6 +496,8 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
         !load_pso(psos_.qk_norm_rope_kv_store, "qk_norm_rope_kv_store") ||
         !load_pso(psos_.swa_commit_ring_fp16, "swa_commit_ring_fp16") ||
         !load_pso(psos_.attn_full_single, "attn_full_single") ||
+        !load_pso(psos_.attn_full_prefill_gqa, "attn_full_prefill_gqa") ||
+        (opts_.use_metal4_gemm && metal_.supports_metal4() && !load_pso(psos_.attn_full_prefill_m4, "attn_full_prefill_m4")) ||
         !load_pso(psos_.attn_full_splitk_pass1, "attn_full_splitk_pass1") ||
         !load_pso(psos_.attn_full_splitk_reduce, "attn_full_splitk_reduce") ||
         !load_pso(psos_.attn_swa_decode, "attn_swa_decode") ||
@@ -1466,6 +1468,9 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                 if (is_full) {
                     const bool use_splitk = (batch.is_pure_decode || (record_spec_trace && T <= opts_.max_batch_size)) &&
                                             (max_pos + 1) >= 256;
+                    const bool use_tiled_prefill = !batch.is_pure_decode && !record_spec_trace &&
+                        (B == 1) && (T >= 16) && (cfg.head_dim == 128) && (kv_.page_size() == 16) &&
+                        (cfg.num_attention_heads == cfg.num_key_value_heads * 4);
                     if (use_splitk) {
                         int n_splits = std::min(MAX_ATTN_SPLITS, std::max(4, (max_pos + 1 + 63) / 64));
                         ap.B_seqs = T;
@@ -1494,6 +1499,40 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBytes:&ap length:sizeof(ap) atIndex:3];
                         [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else if (use_tiled_prefill && psos_.attn_full_prefill_m4) {
+                        [enc setComputePipelineState:as_pso(psos_.attn_full_prefill_m4)];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:2];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:9];
+                        [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:10];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:11];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:12];
+                        [enc dispatchThreadgroups:MTLSizeMake((T + 7) / 8, cfg.num_key_value_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (use_tiled_prefill) {
+                        [enc setComputePipelineState:as_pso(psos_.attn_full_prefill_gqa)];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:2];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:9];
+                        [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:10];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:11];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:12];
+                        [enc dispatchThreadgroups:MTLSizeMake((T + 15) / 16, cfg.num_key_value_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
                         [enc setComputePipelineState:as_pso(psos_.attn_full_single)];
                         [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];

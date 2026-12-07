@@ -202,6 +202,8 @@ private:
         void* qk_norm_rope_kv_store = nullptr;
         void* swa_commit_ring_fp16 = nullptr;
         void* attn_full_single = nullptr;
+        void* attn_full_prefill_gqa = nullptr;
+        void* attn_full_prefill_m4 = nullptr;
         void* attn_full_splitk_pass1 = nullptr;
         void* attn_full_splitk_reduce = nullptr;
         void* attn_swa_decode = nullptr;

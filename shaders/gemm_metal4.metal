@@ -444,3 +444,227 @@ kernel void gemm_m4_q6_g64_64x64_fp32(
     device float* C [[buffer(5)]], constant int& M [[buffer(6)]], constant int& N [[buffer(7)]], constant int& K [[buffer(8)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
 { threadgroup bfloat B_tile[QBN * QBK]; gemm_q6_g64_impl<64, float>(A, W_q4, W_q2, W_scales, W_biases, C, B_tile, M, N, K, tgid, tid); }
+
+// ============================================================================
+// Metal 4 Neural-Accelerator FlashAttention-2 Prefill (Paged FP16 & FP8 GQA!)
+// Uses mpp::tensor_ops::matmul2d directly on Apple10 / M5 Pro matrix engine!
+// BM = 32 (8 query tokens x 4 GQA Q-heads), BN = 32 (2 KV pages = 32 KV tokens), D = 128
+// Threadgroup memory: Q(8KB) + KV(8KB) + S(4KB) + P(2KB) + meta(0.6KB) = 22.6 KB!
+// Grid: (ceil(T / 8), num_kv_heads, 1), TG: (128, 1, 1) (4 simdgroups)
+// ============================================================================
+struct M4AttnParams {
+    int T;
+    int B_seqs;
+    int num_q_heads;
+    int num_kv_heads;
+    int head_dim;
+    float scale;
+    int layer_dense_idx;
+    int num_type_layers;
+    int num_pages;
+    int page_size;
+    int max_pages_per_seq;
+    int sliding_window;
+    int num_splits;
+    int is_fp8;
+};
+
+static inline float4 m4_load_fp8x4(device const uchar* ptr, float sc) {
+    uchar4 raw = *reinterpret_cast<device const uchar4*>(ptr);
+    return float4(fp8_e4m3_to_fp32(raw.x),
+                  fp8_e4m3_to_fp32(raw.y),
+                  fp8_e4m3_to_fp32(raw.z),
+                  fp8_e4m3_to_fp32(raw.w)) * sc;
+}
+
+kernel void attn_full_prefill_m4(
+    device const bfloat* q_buf       [[buffer(0)]],
+    device const float* gate_buf     [[buffer(1)]],
+    device const int* positions      [[buffer(2)]],
+    device const int* seq_slots      [[buffer(3)]],
+    device const int* page_table     [[buffer(4)]],
+    device const half* k_pool_fp16   [[buffer(5)]],
+    device const half* v_pool_fp16   [[buffer(6)]],
+    device const uchar* k_pool_fp8   [[buffer(7)]],
+    device const uchar* v_pool_fp8   [[buffer(8)]],
+    device const half* k_scales_fp8  [[buffer(9)]],
+    device const half* v_scales_fp8  [[buffer(10)]],
+    device bfloat* attn_out          [[buffer(11)]],
+    constant M4AttnParams& p         [[buffer(12)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    int tok_base = int(tgid.x) * 8;
+    int kvh      = int(tgid.y);
+    if (tok_base >= p.T || kvh >= p.num_kv_heads) return;
+
+    int tok_end = min(p.T, tok_base + 8);
+    int slot = seq_slots[tok_base];
+    int max_kv_len = positions[tok_end - 1] + 1;
+    int qh0 = kvh * 4;
+
+    threadgroup half  Q_tile[32 * 128];  // 8 KB
+    threadgroup half  KV_tile[32 * 128]; // 8 KB (reused for K then V!)
+    threadgroup float S_tile[32 * 32];   // 4 KB
+    threadgroup half  P_tile[32 * 32];   // 2 KB
+    threadgroup int   row_pos[32];
+    threadgroup float row_gate[32];
+    threadgroup float row_m[32];
+    threadgroup float row_l[32];
+    threadgroup float row_rescale[32];
+
+    // Load Q[32, 128] once into threadgroup memory (coalesced 4-elem loads)
+    threadgroup half4* q_dst = reinterpret_cast<threadgroup half4*>(Q_tile);
+    for (int idx = int(tid); idx < 1024; idx += 128) {
+        int r = idx >> 5;
+        int dv = idx & 31;
+        int tok = tok_base + (r >> 2);
+        int qh = qh0 + (r & 3);
+        if (tok < p.T) {
+            ulong off = (ulong(tok) * ulong(p.num_q_heads) + ulong(qh)) * 128ul + ulong(dv * 4);
+            q_dst[idx] = half4(float4(*reinterpret_cast<device const bfloat4*>(q_buf + off)));
+        } else {
+            q_dst[idx] = half4(half(0.0f));
+        }
+    }
+    if (tid < 32u) {
+        int r = int(tid);
+        int tok = tok_base + (r >> 2);
+        int qh = qh0 + (r & 3);
+        row_pos[r]     = (tok < p.T) ? positions[tok] : -1;
+        row_gate[r]    = (tok < p.T) ? sigmoid_f32(gate_buf[ulong(tok) * ulong(p.num_q_heads) + ulong(qh)]) : 0.0f;
+        row_m[r]       = -INFINITY;
+        row_l[r]       = 0.0f;
+        row_rescale[r] = 0.0f;
+    }
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        32, 32, 128, false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+
+    constexpr auto desc_pv = matmul2d_descriptor(
+        32, 128, 32, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    tensor<threadgroup half,  extents<int32_t, 128, 32>, tensor_inline> tQ(Q_tile,  extents<int32_t, 128, 32>());
+    tensor<threadgroup half,  extents<int32_t, 128, 32>, tensor_inline> tK(KV_tile, extents<int32_t, 128, 32>());
+    tensor<threadgroup float, extents<int32_t, 32,  32>, tensor_inline> tS(S_tile,  extents<int32_t, 32,  32>());
+    tensor<threadgroup half,  extents<int32_t, 32,  32>, tensor_inline> tP(P_tile,  extents<int32_t, 32,  32>());
+    tensor<threadgroup half,  extents<int32_t, 128, 32>, tensor_inline> tV(KV_tile, extents<int32_t, 128, 32>());
+
+    auto accO = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < accO.get_capacity(); ++i) {
+        if (accO.is_valid_element(i)) accO[i] = 0.0f;
+    }
+
+    device const int* pt_row = page_table + ulong(slot) * ulong(p.max_pages_per_seq);
+    ulong layer_page_base = ulong(p.layer_dense_idx) * ulong(p.num_pages);
+    threadgroup half4* kv_dst = reinterpret_cast<threadgroup half4*>(KV_tile);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kv_base = 0; kv_base < max_kv_len; kv_base += 32) {
+        int page0 = kv_base >> 4;
+        int phys0 = pt_row[page0];
+        int phys1 = ((kv_base + 16) < max_kv_len) ? pt_row[page0 + 1] : phys0;
+
+        // 1. Load K tile [32, 128] (2 KV pages)
+        for (int idx = int(tid); idx < 1024; idx += 128) {
+            int tk = idx >> 5;
+            int dv = idx & 31;
+            int kp = kv_base + tk;
+            if (kp < max_kv_len) {
+                int phys = (tk < 16) ? phys0 : phys1;
+                ulong sidx = ((layer_page_base + ulong(phys)) * ulong(p.num_kv_heads) + ulong(kvh)) * 16ul + ulong(tk & 15);
+                ulong koff = sidx * 128ul + ulong(dv * 4);
+                if (p.is_fp8) {
+                    kv_dst[idx] = half4(m4_load_fp8x4(k_pool_fp8 + koff, float(k_scales_fp8[sidx])));
+                } else {
+                    kv_dst[idx] = *reinterpret_cast<device const half4*>(k_pool_fp16 + koff);
+                }
+            } else {
+                kv_dst[idx] = half4(half(0.0f));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. S[32, 32] = Q[32, 128] @ K[32, 128]^T on M5 Neural Accelerator!
+        op_qk.run(tQ, tK, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Online Softmax across all 32 rows (4 sgs x 8 rows/sg, 32 lanes = 32 keys!)
+        int r0 = int(sg) * 8;
+        for (int r = r0; r < r0 + 8; ++r) {
+            int tp = row_pos[r];
+            int kp = kv_base + int(lane);
+            bool valid = (kp <= tp && kp < max_kv_len);
+            float sc = valid ? (S_tile[r * 32 + int(lane)] * p.scale) : -INFINITY;
+            float rmax = simd_max(sc);
+            float m_old = row_m[r];
+            float l_old = row_l[r];
+            float m_new = max(m_old, rmax);
+            float pv = (valid && m_new > -INFINITY) ? exp(sc - m_new) : 0.0f;
+            float rl = simd_sum(pv);
+            float rescale = (l_old > 0.0f && m_new > -INFINITY) ? exp(m_old - m_new) : 0.0f;
+            if (lane == 0) {
+                row_m[r]       = m_new;
+                row_l[r]       = l_old * rescale + rl;
+                row_rescale[r] = rescale;
+            }
+            P_tile[r * 32 + int(lane)] = half(pv);
+        }
+
+        // 4. Load V tile [32, 128] (reusing KV_tile; op_qk already finished before barrier!)
+        for (int idx = int(tid); idx < 1024; idx += 128) {
+            int tk = idx >> 5;
+            int dv = idx & 31;
+            int kp = kv_base + tk;
+            if (kp < max_kv_len) {
+                int phys = (tk < 16) ? phys0 : phys1;
+                ulong sidx = ((layer_page_base + ulong(phys)) * ulong(p.num_kv_heads) + ulong(kvh)) * 16ul + ulong(tk & 15);
+                ulong voff = sidx * 128ul + ulong(dv * 4);
+                if (p.is_fp8) {
+                    kv_dst[idx] = half4(m4_load_fp8x4(v_pool_fp8 + voff, float(v_scales_fp8[sidx])));
+                } else {
+                    kv_dst[idx] = *reinterpret_cast<device const half4*>(v_pool_fp16 + voff);
+                }
+            } else {
+                kv_dst[idx] = half4(half(0.0f));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. Rescale running accumulator + O[32, 128] += P[32, 32] @ V[32, 128] on Neural Accelerator!
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < accO.get_capacity(); ++i) {
+            if (accO.is_valid_element(i)) {
+                auto idx = accO.get_multidimensional_index(i);
+                accO[i] *= row_rescale[idx[1]];
+            }
+        }
+        op_pv.run(tP, tV, accO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 6. Fuse sigmoid gate + normalize + write output
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < accO.get_capacity(); ++i) {
+        if (accO.is_valid_element(i)) {
+            auto idx = accO.get_multidimensional_index(i);
+            int d = int(idx[0]);
+            int r = int(idx[1]);
+            int tok = tok_base + (r >> 2);
+            if (tok < p.T) {
+                int qh = qh0 + (r & 3);
+                float l_val = row_l[r];
+                float out_v = (l_val > 0.0f) ? (accO[i] * (row_gate[r] / l_val)) : 0.0f;
+                attn_out[((ulong(tok) * ulong(p.num_q_heads) + ulong(qh)) * 128ul) + ulong(d)] = bfloat(out_v);
+            }
+        }
+    }
+}

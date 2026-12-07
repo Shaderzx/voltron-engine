@@ -353,6 +353,169 @@ kernel void attn_full_single(
 }
 
 // ============================================================================
+// 5. Tiled GQA FlashAttention Full-Attention Prefill (BQ=16 x GQA=4 = 64 queries/TG!)
+// Shares every 16-token KV page load across 64 queries -> 64x less KV DRAM traffic!
+// Grid: (ceil(T / 16), num_kv_heads, 1), TG: (256, 1, 1) (8 simdgroups, 2 tokens/sg x 4 Q-heads)
+// Preconditions: B_seqs == 1, num_q_heads / num_kv_heads == 4, head_dim == 128, page_size == 16.
+// ============================================================================
+static inline void flash_update_head(
+    float4 q_vec, float4 k_vec, float4 v_vec, float scale,
+    thread float& m, thread float& l, thread float4& acc)
+{
+    float score = simd_sum(dot(q_vec, k_vec)) * scale;
+    float m_new = max(m, score);
+    float p_val = exp(score - m_new);
+    float rescale = (l > 0.0f) ? exp(m - m_new) : 0.0f;
+    acc = acc * rescale + v_vec * p_val;
+    l = l * rescale + p_val;
+    m = m_new;
+}
+
+kernel void attn_full_prefill_gqa(
+    device const bfloat* q_buf       [[buffer(0)]],
+    device const float* gate_buf     [[buffer(1)]],
+    device const int* positions      [[buffer(2)]],
+    device const int* seq_slots      [[buffer(3)]],
+    device const int* page_table     [[buffer(4)]],
+    device const half* k_pool_fp16   [[buffer(5)]],
+    device const half* v_pool_fp16   [[buffer(6)]],
+    device const uchar* k_pool_fp8   [[buffer(7)]],
+    device const uchar* v_pool_fp8   [[buffer(8)]],
+    device const half* k_scales_fp8  [[buffer(9)]],
+    device const half* v_scales_fp8  [[buffer(10)]],
+    device bfloat* attn_out          [[buffer(11)]],
+    constant AttnParams& p           [[buffer(12)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    int tok_base = int(tgid.x) * 16;
+    int kvh      = int(tgid.y);
+    if (tok_base >= p.T || kvh >= p.num_kv_heads) return;
+
+    int tok_end = min(p.T, tok_base + 16);
+    int slot = seq_slots[tok_base];
+    int max_kv_len = positions[tok_end - 1] + 1;
+    int num_kv_pages = (max_kv_len + 15) >> 4;
+    int qh0 = kvh * 4;
+
+    int tokA = tok_base + int(sg) * 2;
+    int tokB = tokA + 1;
+    bool hasA = (tokA < p.T);
+    bool hasB = (tokB < p.T);
+    int posA = hasA ? positions[tokA] : -1;
+    int posB = hasB ? positions[tokB] : -1;
+
+    bfloat4 qA0 = bfloat4(bfloat(0.0f)), qA1 = qA0, qA2 = qA0, qA3 = qA0;
+    bfloat4 qB0 = qA0, qB1 = qA0, qB2 = qA0, qB3 = qA0;
+    if (hasA) {
+        ulong bA = (ulong(tokA) * ulong(p.num_q_heads) + ulong(qh0)) * 128ul + ulong(lane * 4);
+        qA0 = *reinterpret_cast<device const bfloat4*>(q_buf + bA + 0ul);
+        qA1 = *reinterpret_cast<device const bfloat4*>(q_buf + bA + 128ul);
+        qA2 = *reinterpret_cast<device const bfloat4*>(q_buf + bA + 256ul);
+        qA3 = *reinterpret_cast<device const bfloat4*>(q_buf + bA + 384ul);
+    }
+    if (hasB) {
+        ulong bB = (ulong(tokB) * ulong(p.num_q_heads) + ulong(qh0)) * 128ul + ulong(lane * 4);
+        qB0 = *reinterpret_cast<device const bfloat4*>(q_buf + bB + 0ul);
+        qB1 = *reinterpret_cast<device const bfloat4*>(q_buf + bB + 128ul);
+        qB2 = *reinterpret_cast<device const bfloat4*>(q_buf + bB + 256ul);
+        qB3 = *reinterpret_cast<device const bfloat4*>(q_buf + bB + 384ul);
+    }
+
+    float mA0 = -INFINITY, mA1 = -INFINITY, mA2 = -INFINITY, mA3 = -INFINITY;
+    float lA0 = 0.0f, lA1 = 0.0f, lA2 = 0.0f, lA3 = 0.0f;
+    float4 accA0 = float4(0.0f), accA1 = float4(0.0f), accA2 = float4(0.0f), accA3 = float4(0.0f);
+
+    float mB0 = -INFINITY, mB1 = -INFINITY, mB2 = -INFINITY, mB3 = -INFINITY;
+    float lB0 = 0.0f, lB1 = 0.0f, lB2 = 0.0f, lB3 = 0.0f;
+    float4 accB0 = float4(0.0f), accB1 = float4(0.0f), accB2 = float4(0.0f), accB3 = float4(0.0f);
+
+    threadgroup half4 sm_k[512]; // 16 tokens x 32 half4s = 4 KB
+    threadgroup half4 sm_v[512]; // 16 tokens x 32 half4s = 4 KB
+
+    device const int* pt_row = page_table + ulong(slot) * ulong(p.max_pages_per_seq);
+    ulong layer_page_base = ulong(p.layer_dense_idx) * ulong(p.num_pages);
+
+    for (int pidx = 0; pidx < num_kv_pages; ++pidx) {
+        int phys_page = pt_row[pidx];
+        int kv_pos0 = pidx << 4;
+        int valid_tk = min(16, max_kv_len - kv_pos0);
+        ulong page_slot0 = ((layer_page_base + ulong(phys_page)) * ulong(p.num_kv_heads) + ulong(kvh)) * 16ul;
+
+        // Cooperative coalesced page load: 256 threads x 2 = 512 half4s (one full 16-token page!)
+        #pragma unroll
+        for (uint step = 0u; step < 2u; ++step) {
+            uint elem = tid + step * 256u;
+            int tk = int(elem >> 5);
+            if (tk < valid_tk) {
+                ulong sidx = page_slot0 + ulong(tk);
+                ulong kv_off = sidx * 128ul + ulong((elem & 31u) * 4u);
+                if (p.is_fp8) {
+                    float ks = float(k_scales_fp8[sidx]);
+                    float vs = float(v_scales_fp8[sidx]);
+                    sm_k[elem] = half4(load_fp8x4(k_pool_fp8 + kv_off, ks));
+                    sm_v[elem] = half4(load_fp8x4(v_pool_fp8 + kv_off, vs));
+                } else {
+                    sm_k[elem] = *reinterpret_cast<device const half4*>(k_pool_fp16 + kv_off);
+                    sm_v[elem] = *reinterpret_cast<device const half4*>(v_pool_fp16 + kv_off);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int limA = hasA ? clamp(posA - kv_pos0 + 1, 0, valid_tk) : 0;
+        int limB = hasB ? clamp(posB - kv_pos0 + 1, 0, valid_tk) : 0;
+        int lim_max = max(limA, limB);
+
+        for (int tk = 0; tk < lim_max; ++tk) {
+            uint sm_idx = uint(tk) * 32u + lane;
+            float4 kv = float4(sm_k[sm_idx]);
+            float4 vv = float4(sm_v[sm_idx]);
+            if (tk < limA) {
+                flash_update_head(float4(qA0), kv, vv, p.scale, mA0, lA0, accA0);
+                flash_update_head(float4(qA1), kv, vv, p.scale, mA1, lA1, accA1);
+                flash_update_head(float4(qA2), kv, vv, p.scale, mA2, lA2, accA2);
+                flash_update_head(float4(qA3), kv, vv, p.scale, mA3, lA3, accA3);
+            }
+            if (tk < limB) {
+                flash_update_head(float4(qB0), kv, vv, p.scale, mB0, lB0, accB0);
+                flash_update_head(float4(qB1), kv, vv, p.scale, mB1, lB1, accB1);
+                flash_update_head(float4(qB2), kv, vv, p.scale, mB2, lB2, accB2);
+                flash_update_head(float4(qB3), kv, vv, p.scale, mB3, lB3, accB3);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (hasA) {
+        ulong gA = ulong(tokA) * ulong(p.num_q_heads) + ulong(qh0);
+        ulong oA = gA * 128ul + ulong(lane * 4);
+        float g0 = sigmoid_f32(gate_buf[gA + 0ul]);
+        float g1 = sigmoid_f32(gate_buf[gA + 1ul]);
+        float g2 = sigmoid_f32(gate_buf[gA + 2ul]);
+        float g3 = sigmoid_f32(gate_buf[gA + 3ul]);
+        *reinterpret_cast<device bfloat4*>(attn_out + oA + 0ul)   = bfloat4(lA0 > 0.0f ? accA0 * (g0 / lA0) : float4(0.0f));
+        *reinterpret_cast<device bfloat4*>(attn_out + oA + 128ul) = bfloat4(lA1 > 0.0f ? accA1 * (g1 / lA1) : float4(0.0f));
+        *reinterpret_cast<device bfloat4*>(attn_out + oA + 256ul) = bfloat4(lA2 > 0.0f ? accA2 * (g2 / lA2) : float4(0.0f));
+        *reinterpret_cast<device bfloat4*>(attn_out + oA + 384ul) = bfloat4(lA3 > 0.0f ? accA3 * (g3 / lA3) : float4(0.0f));
+    }
+    if (hasB) {
+        ulong gB = ulong(tokB) * ulong(p.num_q_heads) + ulong(qh0);
+        ulong oB = gB * 128ul + ulong(lane * 4);
+        float g0 = sigmoid_f32(gate_buf[gB + 0ul]);
+        float g1 = sigmoid_f32(gate_buf[gB + 1ul]);
+        float g2 = sigmoid_f32(gate_buf[gB + 2ul]);
+        float g3 = sigmoid_f32(gate_buf[gB + 3ul]);
+        *reinterpret_cast<device bfloat4*>(attn_out + oB + 0ul)   = bfloat4(lB0 > 0.0f ? accB0 * (g0 / lB0) : float4(0.0f));
+        *reinterpret_cast<device bfloat4*>(attn_out + oB + 128ul) = bfloat4(lB1 > 0.0f ? accB1 * (g1 / lB1) : float4(0.0f));
+        *reinterpret_cast<device bfloat4*>(attn_out + oB + 256ul) = bfloat4(lB2 > 0.0f ? accB2 * (g2 / lB2) : float4(0.0f));
+        *reinterpret_cast<device bfloat4*>(attn_out + oB + 384ul) = bfloat4(lB3 > 0.0f ? accB3 * (g3 / lB3) : float4(0.0f));
+    }
+}
+
+// ============================================================================
 // 2. Full Attention Split-K Flash Decoding (Long Context >= 256!)
 // Pass 1: Grid: (num_splits, num_q_heads, B_seqs), TG: (128, 1, 1)
 // Partial buffer layout per (b, qh, split): [m (1f), l (1f), acc (128f)] = 130 floats (padded to 132 floats)
