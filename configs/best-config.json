@@ -1,0 +1,103 @@
+{
+  "engine": "voltron-engine",
+  "target_model": "Akahsizrr/voltron-1.2-mini",
+  "compatible_models": [
+    "Akahsizrr/voltron-1.2-mini",
+    "Akahsizrr/voltron-1.1-mini",
+    "LiquidAI/LFM3-1.7B"
+  ],
+  "hardware_verified": {
+    "machine": "Apple M5 Pro (Mac17,8)",
+    "gpu": "20-core Apple10 / Metal 4",
+    "memory_gb": 64,
+    "recommended_working_set_gb": 55.66,
+    "measured_stream_bw_gbps": 278.8,
+    "measured_bf16_matmul2d_tflops": 31.6,
+    "measured_q4_btile_tflops": 23.29
+  },
+  "profiles": {
+    "pareto_default": {
+      "vbin_profile": "q4_g64-ng8",
+      "disk_gib": 4.30,
+      "flags": [
+        "--kv-cache", "fp16",
+        "--max-ctx", "32768",
+        "--max-batch", "32",
+        "--prefill-chunk", "512",
+        "--spec",
+        "--spec-k", "3",
+        "--thinking-budget", "512",
+        "--thinking-reserve", "384",
+        "--loop-guard"
+      ],
+      "measured": {
+        "warm_startup_ms": 816,
+        "c1_decode_tps": 191.6,
+        "c1_decode_peak_tps": 199.3,
+        "c1_spec_k3_code_edit_tps": 402.8,
+        "c4_decode_tps": 488.7,
+        "c8_decode_tps": 588.4,
+        "c16_decode_tps": 1101.2,
+        "c32_decode_tps": 1989.1,
+        "c32_peak_decode_tps": 2047.7,
+        "prefill_512_tps": 5266,
+        "ashhart_output_parity": "IDENTICAL (24/24) spec, prefix_cache, and c4 concurrent",
+        "ashhart_coder_overclock": "TEMPLATE: CLEAN, TOOLS: PASS, CACHE: HEALTHY (99.4% hit, 37.5x)"
+      }
+    },
+    "long_context_256k_fp8": {
+      "vbin_profile": "q4_g64-ng8",
+      "disk_gib": 4.30,
+      "flags": [
+        "--kv-cache", "fp8",
+        "--max-ctx", "262144",
+        "--max-batch", "4",
+        "--prefill-chunk", "512",
+        "--thinking-budget", "512",
+        "--thinking-reserve", "384",
+        "--loop-guard"
+      ],
+      "measured": {
+        "total_footprint_gib": 7.48,
+        "ctx_32k_prefill_tps": 2561,
+        "ctx_32k_decode_tps": 116.5,
+        "ctx_128k_prefill_tps": 882,
+        "ctx_128k_decode_tps": 41.6,
+        "ctx_256k_prefill_tps": 479,
+        "ctx_256k_decode_tps": 24.0,
+        "ashhart_quant_autopsy": "LOSSLESS_TIER (100% ret, 100% tool, 100% json)"
+      }
+    },
+    "high_precision_q8": {
+      "vbin_profile": "q8_g64",
+      "disk_gib": 7.86,
+      "flags": [
+        "--kv-cache", "fp16",
+        "--max-ctx", "32768",
+        "--max-batch", "32",
+        "--prefill-chunk", "512"
+      ],
+      "measured": {
+        "c1_decode_tps": 123.8,
+        "c4_decode_tps": 443.4,
+        "c32_decode_tps": 1762.6,
+        "ashhart_quant_autopsy": "LOSSLESS_TIER (100% ret, 100% tool, 100% json, 33.3% code)"
+      }
+    },
+    "exact_bf16_reference": {
+      "vbin_profile": "bf16",
+      "disk_gib": 9.47,
+      "flags": [
+        "--kv-cache", "fp16",
+        "--max-ctx", "32768",
+        "--max-batch", "32"
+      ],
+      "measured": {
+        "c1_decode_tps": 70.0,
+        "c4_decode_tps": 260.6,
+        "c32_decode_tps": 1276.1,
+        "pytorch_logit_cosine": 0.99987
+      }
+    }
+  }
+}

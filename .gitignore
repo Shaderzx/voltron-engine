@@ -13,7 +13,6 @@ build/
 __pycache__/
 *.pyc
 .DS_Store
-benchmarks/tmp/
-benchmarks/*.bin
+benchmarks/
 models/
 .gpu.lock

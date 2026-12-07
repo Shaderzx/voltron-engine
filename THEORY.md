@@ -9,7 +9,9 @@
   - `1 GiB` Metal compute read-only streaming: **263.1–285.8 GB/s** (`292.8 GB/s` peak, 95.3% of spec)
   - Exact LFM3-1.7B shape 4-bit `g64` GEMV sweep (`973.2 MB`, 97 dispatches): **278.8 GB/s → 286.5 tok/s**
   - FP16 GEMM (`4096^3` / `8192^3`): **29.93 TFLOPS** / **26.17 TFLOPS**
-  - Naive Metal 4 `mpp::tensor_ops::matmul2d` BF16 `64x64` tile (under concurrent disk load): **20.74 TFLOPS** (`4096^3`) / **17.97 TFLOPS** (`8192^3`) — to be re-measured idle & tuned with larger tiles/k-tiling.
+  - Idle Metal 4 `mpp::tensor_ops::matmul2d` BF16 (`64×128`, 8 simdgroups): **31.60 TFLOPS** (vs naive `64×64` at 20.74 TFLOPS)
+  - Idle Metal 4 `matmul2d` Q4_G64 threadgroup-dequant `btile 64×64×64`: **23.29 TFLOPS** (2.85× faster than native `uint4b_format` cooperative tensor at 8.18 TFLOPS under per-group-64 scale/bias)
+  - Isolated `gemv_q4_m1` Private buffer bandwidth: **275.5 GB/s** (**98.8%** of 278.8 GB/s DRAM streaming ceiling)
 
 ## Model Byte Accounting (`Akahsizrr/voltron-1.2-mini`)
 - **Architecture:** `Lfm3ForCausalLM` (24 layers: 13 `conv` [`L=7`], 5 `sliding_attention` [`W=256`, 4 KV heads, `head_dim=128`], 6 `full_attention` [4 KV heads, `head_dim=128`, `partial_rotary_factor=0.5`], `hidden=2048`, `intermediate=7680`, `vocab=128000`, `tie_word_embeddings=false`, `use_sandwich_norm=true`).
