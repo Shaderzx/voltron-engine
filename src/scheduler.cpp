@@ -206,27 +206,73 @@ void ContinuousScheduler::loop() {
                 r.stats.prefill_ms += (now_s() - t) * 1000;
             } catch (const std::exception& e) { fail(a, e.what()); }
         }
-        // Limit prefill to one chunk per scheduler turn and rotate across waiting prompts.
-        for (size_t j = 0; j < active.size(); ++j) {
-            auto index = (turn+j) % active.size();
-            auto& a = active[index];
-            if (!a.req || a.prefill_done) continue;
-            turn = index+1;
-            try {
+        // Packed multi-sequence chunked prefill!
+        // When no request is streaming yet (fresh concurrent burst), drain waiting prefills so all
+        // admitted sequences decode together at full batch size; once streaming starts, limit to one
+        // packed chunk per turn to keep inter-token latency smooth.
+        auto run_packed_prefill = [&]() -> bool {
+            BatchInput pbatch;
+            struct PrefillItem { size_t idx; int start; int n; int checkpoint; bool save; };
+            std::vector<PrefillItem> items;
+            int budget = chunk;
+            const size_t base_turn = turn;
+            for (size_t j = 0; j < active.size() && budget > 0; ++j) {
+                auto index = (base_turn + j) % active.size();
+                auto& a = active[index];
+                if (!a.req || a.prefill_done) continue;
                 auto& r = *a.req;
-                const auto t = now_s();
-                int end = r.stats.prompt_tokens-1;
+                int end = r.stats.prompt_tokens - 1;
                 const int checkpoint = end / kv.page_size() * kv.page_size();
                 const bool save = r.use_prefix_cache && opts.enable_prefix_cache && r.stats.prompt_tokens >= 256;
-                const int target = save && a.prefill_cursor < checkpoint ? checkpoint : end;
-                const int n = std::min(chunk, target - a.prefill_cursor);
-                prefill(engine_, a.state, r.prompt_tokens.data()+a.prefill_cursor, n);
-                a.prefill_cursor += n;
-                if (save && a.prefill_cursor == checkpoint) kv.save_prefix_snapshot(engine_.metal(), a.state);
-                a.prefill_done = a.prefill_cursor == end;
-                r.stats.prefill_ms += (now_s()-t)*1000;
-            } catch (const std::exception& e) { fail(a, e.what()); }
-            break;
+                const int target = (save && a.prefill_cursor < checkpoint) ? checkpoint : end;
+                const int need = target - a.prefill_cursor;
+                if (need <= 0) {
+                    a.prefill_done = (a.prefill_cursor == end);
+                    continue;
+                }
+                const int n = std::min(budget, need);
+                if (!kv.ensure_pages(a.state, a.state.seq_len + n)) {
+                    fail(a, "KV pool exhausted");
+                    continue;
+                }
+                append_input(pbatch, a.state, r.prompt_tokens.data() + a.prefill_cursor, n);
+                items.push_back({index, a.state.seq_len, n, checkpoint, save});
+                budget -= n;
+                turn = index + 1;
+            }
+            if (items.empty()) return false;
+            try {
+                const auto t = now_s();
+                std::vector<float> unused;
+                if (!engine_.forward_logits(pbatch, unused)) throw std::runtime_error("prefill failed");
+                const double elapsed = (now_s() - t) * 1000.0;
+                for (const auto& it : items) {
+                    auto& a = active[it.idx];
+                    if (!a.req) continue;
+                    auto& r = *a.req;
+                    record_input(a.state, it.start, r.prompt_tokens.data() + a.prefill_cursor, it.n);
+                    a.prefill_cursor += it.n;
+                    if (it.save && a.prefill_cursor == it.checkpoint) kv.save_prefix_snapshot(engine_.metal(), a.state);
+                    a.prefill_done = (a.prefill_cursor == r.stats.prompt_tokens - 1);
+                    r.stats.prefill_ms += elapsed;
+                }
+            } catch (const std::exception& e) {
+                for (const auto& it : items) if (active[it.idx].req) fail(active[it.idx], e.what());
+            }
+            return true;
+        };
+
+        const bool any_streaming = std::any_of(active.begin(), active.end(),
+            [](const ActiveSeq& a) { return a.req && a.generated_count > 0; });
+        if (!any_streaming) {
+            bool did_prefill = false;
+            while (run_packed_prefill()) { did_prefill = true; }
+            if (did_prefill && int(active.size()) < opts.max_batch_size) {
+                std::lock_guard lock(queue_mu_);
+                if (!pending_.empty()) continue;
+            }
+        } else {
+            run_packed_prefill();
         }
 
         bool verified = false;

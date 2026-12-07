@@ -166,7 +166,45 @@ kernel void gemv_q8_g64_m1_fp32(
     gemv_q8_g64_m1_impl<float>(X, W_data, W_scales, Y, N, K, tgid, lane, sg);
 }
 
-// Q8_G64: Small-M (1..8)
+// Q8_G64: Small-M (2..8) — dequantizes 16 weights ONCE into float4 regs across all M tokens!
+template <typename OutT>
+inline void gemv_q8_g64_smallm_impl(
+    device const bfloat* X,
+    device const char* W_data,
+    device const half* W_scales,
+    device OutT* Y,
+    int M, int N, int K,
+    uint tgid, uint lane, uint sg)
+{
+    int row = int(tgid) * 4 + int(sg);
+    if (row >= N) return;
+
+    int num_groups = K >> 6;
+    device const uint4* w_ptr = reinterpret_cast<device const uint4*>(W_data + ulong(row) * ulong(K));
+    device const half* s_ptr  = W_scales + ulong(row) * ulong(num_groups);
+
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    int k16 = K >> 4;
+    for (int j = int(lane); j < k16; j += 32) {
+        uint4 w = w_ptr[j];
+        float sc = float(s_ptr[j >> 2]);
+        float4 w0 = float4(as_type<char4>(w.x)) * sc;
+        float4 w1 = float4(as_type<char4>(w.y)) * sc;
+        float4 w2 = float4(as_type<char4>(w.z)) * sc;
+        float4 w3 = float4(as_type<char4>(w.w)) * sc;
+        int xbase = j * 4;
+        for (int m = 0; m < M; ++m) {
+            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K)) + xbase;
+            acc[m] += dot(w0, float4(xm[0])) + dot(w1, float4(xm[1]))
+                    + dot(w2, float4(xm[2])) + dot(w3, float4(xm[3]));
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        float s = simd_sum(acc[m]);
+        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = OutT(s);
+    }
+}
+
 kernel void gemv_q8_g64_bf16(
     device const bfloat* X           [[buffer(0)]],
     device const char* W_data        [[buffer(1)]],
@@ -179,28 +217,7 @@ kernel void gemv_q8_g64_bf16(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= N) return;
-
-    int num_groups = K >> 6;
-    device const char4* w_ptr = reinterpret_cast<device const char4*>(W_data + ulong(row) * ulong(K));
-    device const half* s_ptr  = W_scales + ulong(row) * ulong(num_groups);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int k8 = K >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        char4 q0 = w_ptr[j * 2];
-        char4 q1 = w_ptr[j * 2 + 1];
-        float sc = float(s_ptr[j >> 3]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K));
-            acc[m] += sc * dot_i8x8(q0, q1, float4(xm[j * 2]), float4(xm[j * 2 + 1]));
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = bfloat(s);
-    }
+    gemv_q8_g64_smallm_impl<bfloat>(X, W_data, W_scales, Y, M, N, K, tgid, lane, sg);
 }
 
 kernel void gemv_q8_g64_fp32(
@@ -215,28 +232,7 @@ kernel void gemv_q8_g64_fp32(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= N) return;
-
-    int num_groups = K >> 6;
-    device const char4* w_ptr = reinterpret_cast<device const char4*>(W_data + ulong(row) * ulong(K));
-    device const half* s_ptr  = W_scales + ulong(row) * ulong(num_groups);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int k8 = K >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        char4 q0 = w_ptr[j * 2];
-        char4 q1 = w_ptr[j * 2 + 1];
-        float sc = float(s_ptr[j >> 3]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K));
-            acc[m] += sc * dot_i8x8(q0, q1, float4(xm[j * 2]), float4(xm[j * 2 + 1]));
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = s;
-    }
+    gemv_q8_g64_smallm_impl<float>(X, W_data, W_scales, Y, M, N, K, tgid, lane, sg);
 }
 
 // ----------------------------------------------------------------------------
@@ -454,7 +450,53 @@ kernel void gemv_q4_m1_pair(
     }
 }
 
-// Q4_G64 / Q4_G32: Small-M (1..8)
+// Q4_G64 / Q4_G32: Small-M (2..8) — unpacks & dequantizes W ONCE outside the m loop!
+template <typename OutT>
+inline void gemv_q4_smallm_impl(
+    device const bfloat* X,
+    device const uchar* W_data,
+    device const half* W_scales,
+    device const half* W_biases,
+    device OutT* Y,
+    int M, int N, int K, int group_shift,
+    uint tgid, uint lane, uint sg)
+{
+    int row = int(tgid) * 4 + int(sg);
+    if (row >= N) return;
+
+    int gshift32 = group_shift - 2;
+    int num_groups = K >> (group_shift + 3);
+    device const uint4* w_ptr = reinterpret_cast<device const uint4*>(W_data + ulong(row) * ulong(K >> 1));
+    device const half* s_ptr  = W_scales + ulong(row) * ulong(num_groups);
+    device const half* b_ptr  = W_biases + ulong(row) * ulong(num_groups);
+
+    float acc[4] = {0,0,0,0};
+    int k32 = K >> 5;
+    for (int j = int(lane); j < k32; j += 32) {
+        uint4 packed = w_ptr[j];
+        int g = j >> gshift32;
+        float sc = float(s_ptr[g]);
+        float bi = float(b_ptr[g]);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uchar4 b = as_type<uchar4>(packed[u]);
+            float4 we = float4(b & uchar4(0x0Fu)) * sc + bi;
+            float4 wo = float4(b >> uchar4(4u)) * sc + bi;
+            float4 w0 = float4(we.x, wo.x, we.y, wo.y);
+            float4 w1 = float4(we.z, wo.z, we.w, wo.w);
+            int xoff = (j << 3) + u * 2;
+            for (int m = 0; m < M; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K)) + xoff;
+                acc[m] += dot(w0, float4(xm[0])) + dot(w1, float4(xm[1]));
+            }
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        float s = simd_sum(acc[m]);
+        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = OutT(s);
+    }
+}
+
 kernel void gemv_q4_bf16(
     device const bfloat* X           [[buffer(0)]],
     device const uchar* W_data       [[buffer(1)]],
@@ -469,32 +511,7 @@ kernel void gemv_q4_bf16(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= N) return;
-
-    int num_groups = K >> (group_shift + 3);
-    device const uint* w_ptr = reinterpret_cast<device const uint*>(W_data + ulong(row) * ulong(K >> 1));
-    device const half* s_ptr = W_scales + ulong(row) * ulong(num_groups);
-    device const half* b_ptr = W_biases + ulong(row) * ulong(num_groups);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int k8 = K >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        uint packed = w_ptr[j];
-        int g = j >> group_shift;
-        float sc = float(s_ptr[g]);
-        float bi = float(b_ptr[g]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            acc[m] += sc * dot_u4x8(packed, x0, x1) + bi * sum8(x0, x1);
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = bfloat(s);
-    }
+    gemv_q4_smallm_impl<bfloat>(X, W_data, W_scales, W_biases, Y, M, N, K, group_shift, tgid, lane, sg);
 }
 
 kernel void gemv_q4_fp32(
@@ -511,32 +528,7 @@ kernel void gemv_q4_fp32(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= N) return;
-
-    int num_groups = K >> (group_shift + 3);
-    device const uint* w_ptr = reinterpret_cast<device const uint*>(W_data + ulong(row) * ulong(K >> 1));
-    device const half* s_ptr = W_scales + ulong(row) * ulong(num_groups);
-    device const half* b_ptr = W_biases + ulong(row) * ulong(num_groups);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int k8 = K >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        uint packed = w_ptr[j];
-        int g = j >> group_shift;
-        float sc = float(s_ptr[g]);
-        float bi = float(b_ptr[g]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            acc[m] += sc * dot_u4x8(packed, x0, x1) + bi * sum8(x0, x1);
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = s;
-    }
+    gemv_q4_smallm_impl<float>(X, W_data, W_scales, W_biases, Y, M, N, K, group_shift, tgid, lane, sg);
 }
 
 // ----------------------------------------------------------------------------
@@ -634,7 +626,58 @@ kernel void gemv_q6_g64_m1_fp32(
     gemv_q6_g64_m1_impl<float>(X, W_q4, W_q2, W_scales, W_biases, Y, N, K, tgid, lane, sg);
 }
 
-// Q6_G64: Small-M (1..8)
+// Q6_G64: Small-M (2..8) — unpacks & dequantizes W ONCE outside the m loop!
+template <typename OutT>
+inline void gemv_q6_g64_smallm_impl(
+    device const bfloat* X,
+    device const uchar* W_q4,
+    device const uchar* W_q2,
+    device const half* W_scales,
+    device const half* W_biases,
+    device OutT* Y,
+    int M, int N, int K,
+    uint tgid, uint lane, uint sg)
+{
+    int row = int(tgid) * 4 + int(sg);
+    if (row >= N) return;
+
+    int num_groups = K >> 6;
+    device const uint4*   q4_ptr = reinterpret_cast<device const uint4*>(W_q4 + ulong(row) * ulong(K >> 1));
+    device const ushort4* q2_ptr = reinterpret_cast<device const ushort4*>(W_q2 + ulong(row) * ulong(K >> 2));
+    device const half*    s_ptr  = W_scales + ulong(row) * ulong(num_groups);
+    device const half*    b_ptr  = W_biases + ulong(row) * ulong(num_groups);
+
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    int k32 = K >> 5;
+    for (int j = int(lane); j < k32; j += 32) {
+        uint4 low = q4_ptr[j];
+        ushort4 hi = q2_ptr[j];
+        int g = j >> 1;
+        float sc = float(s_ptr[g]);
+        float bi = float(b_ptr[g]);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uchar4 b = as_type<uchar4>(low[u]);
+            uint h = uint(hi[u]);
+            uchar4 he = uchar4(uchar(h & 0x3u), uchar((h >> 4) & 0x3u), uchar((h >> 8) & 0x3u), uchar((h >> 12) & 0x3u)) << uchar4(4u);
+            uchar4 ho = uchar4(uchar((h >> 2) & 0x3u), uchar((h >> 6) & 0x3u), uchar((h >> 10) & 0x3u), uchar((h >> 14) & 0x3u)) << uchar4(4u);
+            float4 we = float4((b & uchar4(0x0Fu)) | he) * sc + bi;
+            float4 wo = float4((b >> uchar4(4u)) | ho) * sc + bi;
+            float4 w0 = float4(we.x, wo.x, we.y, wo.y);
+            float4 w1 = float4(we.z, wo.z, we.w, wo.w);
+            int xoff = (j << 3) + u * 2;
+            for (int m = 0; m < M; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K)) + xoff;
+                acc[m] += dot(w0, float4(xm[0])) + dot(w1, float4(xm[1]));
+            }
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        float s = simd_sum(acc[m]);
+        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = OutT(s);
+    }
+}
+
 kernel void gemv_q6_g64_bf16(
     device const bfloat* X           [[buffer(0)]],
     device const uchar* W_q4         [[buffer(1)]],
@@ -649,34 +692,7 @@ kernel void gemv_q6_g64_bf16(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= N) return;
-
-    int num_groups = K >> 6;
-    device const uint* q4_ptr   = reinterpret_cast<device const uint*>(W_q4 + ulong(row) * ulong(K >> 1));
-    device const ushort* q2_ptr = reinterpret_cast<device const ushort*>(W_q2 + ulong(row) * ulong(K >> 2));
-    device const half* s_ptr    = W_scales + ulong(row) * ulong(num_groups);
-    device const half* b_ptr    = W_biases + ulong(row) * ulong(num_groups);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int k8 = K >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        uint low4  = q4_ptr[j];
-        ushort hi2 = q2_ptr[j];
-        int g = j >> 3;
-        float sc = float(s_ptr[g]);
-        float bi = float(b_ptr[g]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            acc[m] += sc * dot_q6x8(low4, hi2, x0, x1) + bi * sum8(x0, x1);
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = bfloat(s);
-    }
+    gemv_q6_g64_smallm_impl<bfloat>(X, W_q4, W_q2, W_scales, W_biases, Y, M, N, K, tgid, lane, sg);
 }
 
 kernel void gemv_q6_g64_fp32(
@@ -693,34 +709,7 @@ kernel void gemv_q6_g64_fp32(
     uint lane                        [[thread_index_in_simdgroup]],
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
-    int row = int(tgid) * 4 + int(sg);
-    if (row >= N) return;
-
-    int num_groups = K >> 6;
-    device const uint* q4_ptr   = reinterpret_cast<device const uint*>(W_q4 + ulong(row) * ulong(K >> 1));
-    device const ushort* q2_ptr = reinterpret_cast<device const ushort*>(W_q2 + ulong(row) * ulong(K >> 2));
-    device const half* s_ptr    = W_scales + ulong(row) * ulong(num_groups);
-    device const half* b_ptr    = W_biases + ulong(row) * ulong(num_groups);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int k8 = K >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        uint low4  = q4_ptr[j];
-        ushort hi2 = q2_ptr[j];
-        int g = j >> 3;
-        float sc = float(s_ptr[g]);
-        float bi = float(b_ptr[g]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(K));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            acc[m] += sc * dot_q6x8(low4, hi2, x0, x1) + bi * sum8(x0, x1);
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0) Y[ulong(m) * ulong(N) + ulong(row)] = s;
-    }
+    gemv_q6_g64_smallm_impl<float>(X, W_q4, W_q2, W_scales, W_biases, Y, M, N, K, tgid, lane, sg);
 }
 
 // ============================================================================
@@ -957,26 +946,28 @@ kernel void gemv_swiglu_q8_g64(
     if (row >= inter) return;
 
     int num_groups = hidden >> 6;
-    device const char4* w1_ptr  = reinterpret_cast<device const char4*>(W1_data + ulong(row) * ulong(hidden));
+    device const uint4* w1_ptr  = reinterpret_cast<device const uint4*>(W1_data + ulong(row) * ulong(hidden));
     device const half*  s1_ptr  = W1_scales + ulong(row) * ulong(num_groups);
-    device const char4* w3_ptr  = reinterpret_cast<device const char4*>(W3_data + ulong(row) * ulong(hidden));
+    device const uint4* w3_ptr  = reinterpret_cast<device const uint4*>(W3_data + ulong(row) * ulong(hidden));
     device const half*  s3_ptr  = W3_scales + ulong(row) * ulong(num_groups);
 
     float acc1[8] = {0,0,0,0,0,0,0,0};
     float acc3[8] = {0,0,0,0,0,0,0,0};
-    int k8 = hidden >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        int g = j >> 3;
-        char4 w1a = w1_ptr[j * 2], w1b = w1_ptr[j * 2 + 1];
-        char4 w3a = w3_ptr[j * 2], w3b = w3_ptr[j * 2 + 1];
-        float s1 = float(s1_ptr[g]);
-        float s3 = float(s3_ptr[g]);
+    int k16 = hidden >> 4;
+    for (int j = int(lane); j < k16; j += 32) {
+        uint4 a = w1_ptr[j], c = w3_ptr[j];
+        int g = j >> 2;
+        float s1 = float(s1_ptr[g]), s3 = float(s3_ptr[g]);
+        float4 a0 = float4(as_type<char4>(a.x)) * s1, a1 = float4(as_type<char4>(a.y)) * s1;
+        float4 a2 = float4(as_type<char4>(a.z)) * s1, a3 = float4(as_type<char4>(a.w)) * s1;
+        float4 c0 = float4(as_type<char4>(c.x)) * s3, c1 = float4(as_type<char4>(c.y)) * s3;
+        float4 c2 = float4(as_type<char4>(c.z)) * s3, c3 = float4(as_type<char4>(c.w)) * s3;
+        int xbase = j * 4;
         for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(hidden));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            acc1[m] += s1 * dot_i8x8(w1a, w1b, x0, x1);
-            acc3[m] += s3 * dot_i8x8(w3a, w3b, x0, x1);
+            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(hidden)) + xbase;
+            float4 x0 = float4(xm[0]), x1 = float4(xm[1]), x2 = float4(xm[2]), x3 = float4(xm[3]);
+            acc1[m] += dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3);
+            acc3[m] += dot(c0, x0) + dot(c1, x1) + dot(c2, x2) + dot(c3, x3);
         }
     }
     for (int m = 0; m < M; ++m) {
@@ -1006,29 +997,38 @@ kernel void gemv_swiglu_q4(
     int row = int(tgid) * 4 + int(sg);
     if (row >= inter) return;
 
+    int gshift32 = group_shift - 2;
     int num_groups = hidden >> (group_shift + 3);
-    device const uint* w1_ptr   = reinterpret_cast<device const uint*>(W1_data + ulong(row) * ulong(hidden >> 1));
-    device const half* s1_ptr   = W1_scales + ulong(row) * ulong(num_groups);
-    device const half* b1_ptr   = W1_biases + ulong(row) * ulong(num_groups);
-    device const uint* w3_ptr   = reinterpret_cast<device const uint*>(W3_data + ulong(row) * ulong(hidden >> 1));
-    device const half* s3_ptr   = W3_scales + ulong(row) * ulong(num_groups);
-    device const half* b3_ptr   = W3_biases + ulong(row) * ulong(num_groups);
+    device const uint4* w1_ptr  = reinterpret_cast<device const uint4*>(W1_data + ulong(row) * ulong(hidden >> 1));
+    device const half*  s1_ptr  = W1_scales + ulong(row) * ulong(num_groups);
+    device const half*  b1_ptr  = W1_biases + ulong(row) * ulong(num_groups);
+    device const uint4* w3_ptr  = reinterpret_cast<device const uint4*>(W3_data + ulong(row) * ulong(hidden >> 1));
+    device const half*  s3_ptr  = W3_scales + ulong(row) * ulong(num_groups);
+    device const half*  b3_ptr  = W3_biases + ulong(row) * ulong(num_groups);
 
-    float acc1[8] = {0,0,0,0,0,0,0,0};
-    float acc3[8] = {0,0,0,0,0,0,0,0};
-    int k8 = hidden >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        int g = j >> group_shift;
-        uint p1 = w1_ptr[j], p3 = w3_ptr[j];
+    float acc1[4] = {0,0,0,0};
+    float acc3[4] = {0,0,0,0};
+    int k32 = hidden >> 5;
+    for (int j = int(lane); j < k32; j += 32) {
+        uint4 p1 = w1_ptr[j], p3 = w3_ptr[j];
+        int g = j >> gshift32;
         float s1 = float(s1_ptr[g]), b1 = float(b1_ptr[g]);
         float s3 = float(s3_ptr[g]), b3 = float(b3_ptr[g]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(hidden));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            float sx = sum8(x0, x1);
-            acc1[m] += s1 * dot_u4x8(p1, x0, x1) + b1 * sx;
-            acc3[m] += s3 * dot_u4x8(p3, x0, x1) + b3 * sx;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uchar4 u1 = as_type<uchar4>(p1[u]);
+            uchar4 u3 = as_type<uchar4>(p3[u]);
+            float4 w1e = float4(u1 & uchar4(0x0Fu)) * s1 + b1, w1o = float4(u1 >> uchar4(4u)) * s1 + b1;
+            float4 w3e = float4(u3 & uchar4(0x0Fu)) * s3 + b3, w3o = float4(u3 >> uchar4(4u)) * s3 + b3;
+            float4 a0 = float4(w1e.x, w1o.x, w1e.y, w1o.y), a1 = float4(w1e.z, w1o.z, w1e.w, w1o.w);
+            float4 c0 = float4(w3e.x, w3o.x, w3e.y, w3o.y), c1 = float4(w3e.z, w3o.z, w3e.w, w3o.w);
+            int xoff = (j << 3) + u * 2;
+            for (int m = 0; m < M; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(hidden)) + xoff;
+                float4 x0 = float4(xm[0]), x1 = float4(xm[1]);
+                acc1[m] += dot(a0, x0) + dot(a1, x1);
+                acc3[m] += dot(c0, x0) + dot(c1, x1);
+            }
         }
     }
     for (int m = 0; m < M; ++m) {
@@ -1060,31 +1060,47 @@ kernel void gemv_swiglu_q6_g64(
     if (row >= inter) return;
 
     int num_groups = hidden >> 6;
-    device const uint*   w1_q4  = reinterpret_cast<device const uint*>(W1_q4 + ulong(row) * ulong(hidden >> 1));
-    device const ushort* w1_q2  = reinterpret_cast<device const ushort*>(W1_q2 + ulong(row) * ulong(hidden >> 2));
-    device const half*   s1_ptr = W1_scales + ulong(row) * ulong(num_groups);
-    device const half*   b1_ptr = W1_biases + ulong(row) * ulong(num_groups);
-    device const uint*   w3_q4  = reinterpret_cast<device const uint*>(W3_q4 + ulong(row) * ulong(hidden >> 1));
-    device const ushort* w3_q2  = reinterpret_cast<device const ushort*>(W3_q2 + ulong(row) * ulong(hidden >> 2));
-    device const half*   s3_ptr = W3_scales + ulong(row) * ulong(num_groups);
-    device const half*   b3_ptr = W3_biases + ulong(row) * ulong(num_groups);
+    device const uint4*   w1_q4  = reinterpret_cast<device const uint4*>(W1_q4 + ulong(row) * ulong(hidden >> 1));
+    device const ushort4* w1_q2  = reinterpret_cast<device const ushort4*>(W1_q2 + ulong(row) * ulong(hidden >> 2));
+    device const half*    s1_ptr = W1_scales + ulong(row) * ulong(num_groups);
+    device const half*    b1_ptr = W1_biases + ulong(row) * ulong(num_groups);
+    device const uint4*   w3_q4  = reinterpret_cast<device const uint4*>(W3_q4 + ulong(row) * ulong(hidden >> 1));
+    device const ushort4* w3_q2  = reinterpret_cast<device const ushort4*>(W3_q2 + ulong(row) * ulong(hidden >> 2));
+    device const half*    s3_ptr = W3_scales + ulong(row) * ulong(num_groups);
+    device const half*    b3_ptr = W3_biases + ulong(row) * ulong(num_groups);
 
     float acc1[8] = {0,0,0,0,0,0,0,0};
     float acc3[8] = {0,0,0,0,0,0,0,0};
-    int k8 = hidden >> 3;
-    for (int j = int(lane); j < k8; j += 32) {
-        int g = j >> 3;
-        uint p1 = w1_q4[j], p3 = w3_q4[j];
-        ushort h1 = w1_q2[j], h3 = w3_q2[j];
+    int k32 = hidden >> 5;
+    for (int j = int(lane); j < k32; j += 32) {
+        uint4 l1 = w1_q4[j], l3 = w3_q4[j];
+        ushort4 h1 = w1_q2[j], h3 = w3_q2[j];
+        int g = j >> 1;
         float s1 = float(s1_ptr[g]), b1 = float(b1_ptr[g]);
         float s3 = float(s3_ptr[g]), b3 = float(b3_ptr[g]);
-        for (int m = 0; m < M; ++m) {
-            device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(hidden));
-            float4 x0 = float4(xm[j * 2]);
-            float4 x1 = float4(xm[j * 2 + 1]);
-            float sx = sum8(x0, x1);
-            acc1[m] += s1 * dot_q6x8(p1, h1, x0, x1) + b1 * sx;
-            acc3[m] += s3 * dot_q6x8(p3, h3, x0, x1) + b3 * sx;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uchar4 u1 = as_type<uchar4>(l1[u]); uint hh1 = uint(h1[u]);
+            uchar4 h1e = uchar4(uchar(hh1 & 0x3u), uchar((hh1 >> 4) & 0x3u), uchar((hh1 >> 8) & 0x3u), uchar((hh1 >> 12) & 0x3u)) << uchar4(4u);
+            uchar4 h1o = uchar4(uchar((hh1 >> 2) & 0x3u), uchar((hh1 >> 6) & 0x3u), uchar((hh1 >> 10) & 0x3u), uchar((hh1 >> 14) & 0x3u)) << uchar4(4u);
+            float4 w1e = float4((u1 & uchar4(0x0Fu)) | h1e) * s1 + b1;
+            float4 w1o = float4((u1 >> uchar4(4u)) | h1o) * s1 + b1;
+
+            uchar4 u3 = as_type<uchar4>(l3[u]); uint hh3 = uint(h3[u]);
+            uchar4 h3e = uchar4(uchar(hh3 & 0x3u), uchar((hh3 >> 4) & 0x3u), uchar((hh3 >> 8) & 0x3u), uchar((hh3 >> 12) & 0x3u)) << uchar4(4u);
+            uchar4 h3o = uchar4(uchar((hh3 >> 2) & 0x3u), uchar((hh3 >> 6) & 0x3u), uchar((hh3 >> 10) & 0x3u), uchar((hh3 >> 14) & 0x3u)) << uchar4(4u);
+            float4 w3e = float4((u3 & uchar4(0x0Fu)) | h3e) * s3 + b3;
+            float4 w3o = float4((u3 >> uchar4(4u)) | h3o) * s3 + b3;
+
+            float4 a0 = float4(w1e.x, w1o.x, w1e.y, w1o.y), a1 = float4(w1e.z, w1o.z, w1e.w, w1o.w);
+            float4 c0 = float4(w3e.x, w3o.x, w3e.y, w3o.y), c1 = float4(w3e.z, w3o.z, w3e.w, w3o.w);
+            int xoff = (j << 3) + u * 2;
+            for (int m = 0; m < M; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(X + ulong(m) * ulong(hidden)) + xoff;
+                float4 x0 = float4(xm[0]), x1 = float4(xm[1]);
+                acc1[m] += dot(a0, x0) + dot(a1, x1);
+                acc3[m] += dot(c0, x0) + dot(c1, x1);
+            }
         }
     }
     for (int m = 0; m < M; ++m) {

@@ -520,7 +520,9 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
             !load_pso(psos_.gemv_bf16_smallm_fp32, "gemv_bf16_smallm_fp32") ||
             !load_pso(psos_.gemv_swiglu_bf16, "gemv_swiglu_bf16")) return false;
         if (allow_m4) {
-            if (!load_pso(psos_.gemm_m4_bf16_64x64_bf16, "gemm_m4_bf16_64x64_bf16") ||
+            if (!load_pso(psos_.gemm_m4_bf16_64x128_bf16, "gemm_m4_bf16_64x128_bf16") ||
+                !load_pso(psos_.gemm_m4_bf16_64x128_fp32, "gemm_m4_bf16_64x128_fp32") ||
+                !load_pso(psos_.gemm_m4_bf16_64x64_bf16, "gemm_m4_bf16_64x64_bf16") ||
                 !load_pso(psos_.gemm_m4_bf16_32x64_bf16, "gemm_m4_bf16_32x64_bf16") ||
                 !load_pso(psos_.gemm_m4_bf16_64x64_fp32, "gemm_m4_bf16_64x64_fp32") ||
                 !load_pso(psos_.gemm_m4_bf16_32x64_fp32, "gemm_m4_bf16_32x64_fp32")) return false;
@@ -535,7 +537,9 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
             !load_pso(psos_.gemv_swiglu_q8_g64, "gemv_swiglu_q8_g64")) return false;
         if (allow_m4) {
             if (!load_pso(psos_.gemm_m4_q8_g64_bf16, "gemm_m4_q8_g64_bf16") ||
-                !load_pso(psos_.gemm_m4_q8_g64_fp32, "gemm_m4_q8_g64_fp32")) return false;
+                !load_pso(psos_.gemm_m4_q8_g64_fp32, "gemm_m4_q8_g64_fp32") ||
+                !load_pso(psos_.gemm_m4_q8_g64_64x64_bf16, "gemm_m4_q8_g64_64x64_bf16") ||
+                !load_pso(psos_.gemm_m4_q8_g64_64x64_fp32, "gemm_m4_q8_g64_64x64_fp32")) return false;
         }
     }
     if (has_q4) {
@@ -549,7 +553,9 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
             !load_pso(psos_.gemv_swiglu_q4, "gemv_swiglu_q4")) return false;
         if (allow_m4) {
             if (!load_pso(psos_.gemm_m4_q4_bf16, "gemm_m4_q4_bf16") ||
-                !load_pso(psos_.gemm_m4_q4_fp32, "gemm_m4_q4_fp32")) return false;
+                !load_pso(psos_.gemm_m4_q4_fp32, "gemm_m4_q4_fp32") ||
+                !load_pso(psos_.gemm_m4_q4_64x64_bf16, "gemm_m4_q4_64x64_bf16") ||
+                !load_pso(psos_.gemm_m4_q4_64x64_fp32, "gemm_m4_q4_64x64_fp32")) return false;
         }
     }
     if (has_q6) {
@@ -561,7 +567,9 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
             !load_pso(psos_.gemv_swiglu_q6_g64, "gemv_swiglu_q6_g64")) return false;
         if (allow_m4) {
             if (!load_pso(psos_.gemm_m4_q6_g64_bf16, "gemm_m4_q6_g64_bf16") ||
-                !load_pso(psos_.gemm_m4_q6_g64_fp32, "gemm_m4_q6_g64_fp32")) return false;
+                !load_pso(psos_.gemm_m4_q6_g64_fp32, "gemm_m4_q6_g64_fp32") ||
+                !load_pso(psos_.gemm_m4_q6_g64_64x64_bf16, "gemm_m4_q6_g64_64x64_bf16") ||
+                !load_pso(psos_.gemm_m4_q6_g64_64x64_fp32, "gemm_m4_q6_g64_64x64_fp32")) return false;
         }
     }
     return true;
@@ -721,8 +729,8 @@ void VoltronEngine::encode_linear(
         } else if (M <= 4 || !allow_m4) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemv_bf16_smallm_fp32 : psos_.gemv_bf16_smallm_bf16);
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 4) {
-                int mc = std::min(4, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
                 [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
                 [enc setBuffer:obuf offset:out_off + size_t(m0) * size_t(N) * out_elem_sz atIndex:2];
@@ -732,14 +740,24 @@ void VoltronEngine::encode_linear(
                 [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
+        } else if (M >= 64 && N >= 256) {
+            void* p = out_fp32 ? psos_.gemm_m4_bf16_64x128_fp32 : psos_.gemm_m4_bf16_64x128_bf16;
+            [enc setComputePipelineState:as_pso(p)];
+            [enc setBuffer:ibuf offset:in_off atIndex:0];
+            [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+            [enc setBuffer:obuf offset:out_off atIndex:2];
+            [enc setBytes:&M length:sizeof(M) atIndex:3];
+            [enc setBytes:&N length:sizeof(N) atIndex:4];
+            [enc setBytes:&K length:sizeof(K) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 127) / 128, (M + 63) / 64, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            const bool use64 = (M >= 32);
+            const bool use64 = (M > 32);
             void* p = use64
                 ? (out_fp32 ? psos_.gemm_m4_bf16_64x64_fp32 : psos_.gemm_m4_bf16_64x64_bf16)
                 : (out_fp32 ? psos_.gemm_m4_bf16_32x64_fp32 : psos_.gemm_m4_bf16_32x64_bf16);
             const int bm = use64 ? 64 : 32;
-            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)p;
-            [enc setComputePipelineState:pso];
+            [enc setComputePipelineState:as_pso(p)];
             [enc setBuffer:ibuf offset:in_off atIndex:0];
             [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
             [enc setBuffer:obuf offset:out_off atIndex:2];
@@ -767,8 +785,8 @@ void VoltronEngine::encode_linear(
         } else if (M <= 4 || !allow_m4) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemv_q8_g64_fp32 : psos_.gemv_q8_g64_bf16);
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 4) {
-                int mc = std::min(4, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
                 [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
@@ -780,8 +798,12 @@ void VoltronEngine::encode_linear(
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else {
-            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemm_m4_q8_g64_fp32 : psos_.gemm_m4_q8_g64_bf16);
-            [enc setComputePipelineState:pso];
+            const bool use64 = (M > 32);
+            void* p = use64
+                ? (out_fp32 ? psos_.gemm_m4_q8_g64_64x64_fp32 : psos_.gemm_m4_q8_g64_64x64_bf16)
+                : (out_fp32 ? psos_.gemm_m4_q8_g64_fp32 : psos_.gemm_m4_q8_g64_bf16);
+            const int bm = use64 ? 64 : 32;
+            [enc setComputePipelineState:as_pso(p)];
             [enc setBuffer:ibuf offset:in_off atIndex:0];
             [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
             [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
@@ -789,7 +811,7 @@ void VoltronEngine::encode_linear(
             [enc setBytes:&M length:sizeof(M) atIndex:4];
             [enc setBytes:&N length:sizeof(N) atIndex:5];
             [enc setBytes:&K length:sizeof(K) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + bm - 1) / bm, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         return;
@@ -829,8 +851,12 @@ void VoltronEngine::encode_linear(
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else {
-            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemm_m4_q4_fp32 : psos_.gemm_m4_q4_bf16);
-            [enc setComputePipelineState:pso];
+            const bool use64 = (M > 32);
+            void* p = use64
+                ? (out_fp32 ? psos_.gemm_m4_q4_64x64_fp32 : psos_.gemm_m4_q4_64x64_bf16)
+                : (out_fp32 ? psos_.gemm_m4_q4_fp32 : psos_.gemm_m4_q4_bf16);
+            const int bm = use64 ? 64 : 32;
+            [enc setComputePipelineState:as_pso(p)];
             [enc setBuffer:ibuf offset:in_off atIndex:0];
             [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
             [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
@@ -840,7 +866,7 @@ void VoltronEngine::encode_linear(
             [enc setBytes:&N length:sizeof(N) atIndex:6];
             [enc setBytes:&K length:sizeof(K) atIndex:7];
             [enc setBytes:&gsize length:sizeof(gsize) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + bm - 1) / bm, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         return;
@@ -863,8 +889,8 @@ void VoltronEngine::encode_linear(
         } else if (M <= 4 || !allow_m4) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemv_q6_g64_fp32 : psos_.gemv_q6_g64_bf16);
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 4) {
-                int mc = std::min(4, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
                 [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w->extra_offset atIndex:2];
@@ -878,8 +904,12 @@ void VoltronEngine::encode_linear(
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else {
-            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemm_m4_q6_g64_fp32 : psos_.gemm_m4_q6_g64_bf16);
-            [enc setComputePipelineState:pso];
+            const bool use64 = (M > 32);
+            void* p = use64
+                ? (out_fp32 ? psos_.gemm_m4_q6_g64_64x64_fp32 : psos_.gemm_m4_q6_g64_64x64_bf16)
+                : (out_fp32 ? psos_.gemm_m4_q6_g64_fp32 : psos_.gemm_m4_q6_g64_bf16);
+            const int bm = use64 ? 64 : 32;
+            [enc setComputePipelineState:as_pso(p)];
             [enc setBuffer:ibuf offset:in_off atIndex:0];
             [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
             [enc setBuffer:wbuf offset:w->extra_offset atIndex:2];
@@ -889,7 +919,7 @@ void VoltronEngine::encode_linear(
             [enc setBytes:&M length:sizeof(M) atIndex:6];
             [enc setBytes:&N length:sizeof(N) atIndex:7];
             [enc setBytes:&K length:sizeof(K) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + bm - 1) / bm, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         return;
@@ -916,14 +946,18 @@ void VoltronEngine::encode_swiglu_up_gate(
         if (w1->dtype == DType::BF16) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)psos_.gemv_swiglu_bf16;
             [enc setComputePipelineState:pso];
-            [enc setBuffer:ibuf offset:0 atIndex:0];
-            [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
-            [enc setBuffer:wbuf offset:w3->data_offset atIndex:2];
-            [enc setBuffer:obuf offset:0 atIndex:3];
-            [enc setBytes:&inter length:sizeof(inter) atIndex:4];
-            [enc setBytes:&hidden length:sizeof(hidden) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((inter + 3) / 4, M, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
+                [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w3->data_offset atIndex:2];
+                [enc setBuffer:obuf offset:size_t(m0) * size_t(inter) * 2 atIndex:3];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:4];
+                [enc setBytes:&inter length:sizeof(inter) atIndex:5];
+                [enc setBytes:&hidden length:sizeof(hidden) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((inter + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             return;
         }
         if (w1->dtype == DType::Q8_G64) {
@@ -980,8 +1014,8 @@ void VoltronEngine::encode_swiglu_up_gate(
             }
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)psos_.gemv_swiglu_q4;
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w1->scales_offset atIndex:2];
