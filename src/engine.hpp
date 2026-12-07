@@ -164,6 +164,9 @@ private:
         void* gemv_q6_g64_m1_fp32 = nullptr;
         void* gemv_q6_g64_bf16 = nullptr;
         void* gemv_q6_g64_fp32 = nullptr;
+        void* gemv_swiglu_q8_g64_m1 = nullptr;
+        void* gemv_swiglu_q4_m1 = nullptr;
+        void* gemv_swiglu_q6_g64_m1 = nullptr;
         void* gemv_swiglu_q8_g64 = nullptr;
         void* gemv_swiglu_q4 = nullptr;
         void* gemv_swiglu_q6_g64 = nullptr;
