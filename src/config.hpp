@@ -139,7 +139,7 @@ struct EngineOptions {
     bool enable_ngram = true;
     bool enable_prefix_cache = true;
     bool enable_spec_decode = false;
-    int spec_draft_tokens = 4;
+    int spec_draft_tokens = 3;
     bool use_metal4_gemm = true;
 };
 

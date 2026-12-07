@@ -306,9 +306,10 @@ void generate(int fd, const std::string& body, bool chat, VoltronEngine& engine,
             if (!m.is_object() || !m.find("role") || !m.find("role")->is_string()) throw BadRequest("missing message role");
         auto* tools=input.find("tools");
         if (tools && !tools->is_array() && !tools->is_null()) throw BadRequest("tools must be an array");
+        p.enable_thinking = cfg.default_enable_thinking;
         if (auto* kwargs=input.find("chat_template_kwargs")) {
             if (!kwargs->is_object()) throw BadRequest("chat_template_kwargs must be an object");
-            p.enable_thinking=boolean(*kwargs,"enable_thinking",true);
+            p.enable_thinking=boolean(*kwargs,"enable_thinking",cfg.default_enable_thinking);
         }
         auto rendered=tok.apply_chat_template(*messages,tools,true,p.enable_thinking);
         req->prompt_tokens=tok.encode(rendered);

@@ -52,7 +52,8 @@ public:
     KVCacheManager& kv() { return kv_; }
 
     // General forward pass returning logits [logit_indices.size(), vocab_size] in float32 (CPU readable)
-    bool forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump = nullptr);
+    bool forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump = nullptr,
+                        bool record_spec_trace = false);
 
     // Fast GPU-resident c1 / cN decode step: runs entire 24-layer + 6-Ngram forward + GPU sampling in ONE command buffer!
     // Returns 1 sampled token per sequence in batch.seqs
@@ -63,11 +64,16 @@ public:
         std::vector<SampleResult>& out_samples);
 
     // Multi-token forward + logits for speculative verification (1 sequence, K+1 tokens verified in parallel!)
+    // Captures O(1) GPU recurrent-state traces (conv + N-gram conv) & SWA ring backup for ~3.5 us exact rollback!
     bool verify_tokens_logits(
         SeqState& seq,
         const std::vector<int32_t>& tokens,
         int start_pos,
         std::vector<float>& out_logits);
+
+    // O(1) exact hybrid-state rollback after partial speculative draft acceptance (1 <= consumed < total_k).
+    // Restores full KV pages, short-conv shift windows, N-gram dilated-conv windows, SWA ring slots, and N-gram token history!
+    bool rollback_speculative(SeqState& seq, int start_pos, int consumed, int total_k);
 
     // Performance stats
     double last_gpu_ms() const { return last_gpu_ms_; }
@@ -219,6 +225,16 @@ private:
     ResolvedPSOs psos_{};
     MetalBufferHandle dump_row_buf_;   // tiny shared staging row used ONLY when dump != nullptr
     MetalBufferHandle argmax_tmp_buf_; // tiny private scratch [max_batch * 64 * 8B] for 2-stage greedy argmax
+
+    // O(1) Speculative decoding recurrent-state trace & SWA ring backup
+    int spec_trace_cap_ = 0;
+    MetalBufferHandle spec_conv_trace_;       // [spec_trace_cap, num_conv, hidden, conv_L_cache] bf16 shared
+    MetalBufferHandle spec_ngram_conv_trace_; // [spec_trace_cap, num_ngram, hidden, conv_pad] bf16 shared
+    std::vector<uint16_t> spec_swa_k_backup_; // [spec_trace_cap * num_swa * num_kv_heads * head_dim] fp16 host
+    std::vector<uint16_t> spec_swa_v_backup_;
+    int spec_backup_slot_ = -1;
+    int spec_backup_start_pos_ = -1;
+    int spec_backup_k_ = 0;
 
     // Quick layer -> ngram index (-1 if none)
     std::vector<int> layer_to_ngram_;

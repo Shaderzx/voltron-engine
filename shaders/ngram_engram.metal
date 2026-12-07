@@ -177,6 +177,9 @@ kernel void ngram_gate_scale_bf16(
 
     threadgroup float sm_k[8];
     threadgroup float sm_q[8];
+    threadgroup float sm_k2[8];
+    threadgroup float sm_q2[8];
+    threadgroup float tg_out[3];
 
     // Pass 1: variance of k and x
     float k_ss = 0.0f;
@@ -199,13 +202,13 @@ kernel void ngram_gate_scale_bf16(
         float tk = simd_sum((lane < 8) ? sm_k[lane] : 0.0f);
         float tq = simd_sum((lane < 8) ? sm_q[lane] : 0.0f);
         if (lane == 0) {
-            sm_k[0] = rsqrt(tk / float(p.hidden) + p.eps);
-            sm_q[0] = rsqrt(tq / float(p.hidden) + p.eps);
+            tg_out[0] = rsqrt(tk / float(p.hidden) + p.eps);
+            tg_out[1] = rsqrt(tq / float(p.hidden) + p.eps);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float k_inv_rms = sm_k[0];
-    float q_inv_rms = sm_q[0];
+    float k_inv_rms = tg_out[0];
+    float q_inv_rms = tg_out[1];
 
     // Pass 2: dot(norm_k, norm_q) and optional domain_gate(domain_norm(x))
     float kq_dot = 0.0f;
@@ -230,14 +233,14 @@ kernel void ngram_gate_scale_bf16(
     kq_dot  = simd_sum(kq_dot);
     dom_dot = simd_sum(dom_dot);
     if (lane == 0) {
-        sm_k[sg] = kq_dot;
-        sm_q[sg] = dom_dot;
+        sm_k2[sg] = kq_dot;
+        sm_q2[sg] = dom_dot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0) {
-        float tkq  = simd_sum((lane < 8) ? sm_k[lane] : 0.0f);
-        float tdom = simd_sum((lane < 8) ? sm_q[lane] : 0.0f);
+        float tkq  = simd_sum((lane < 8) ? sm_k2[lane] : 0.0f);
+        float tdom = simd_sum((lane < 8) ? sm_q2[lane] : 0.0f);
         if (lane == 0) {
             float raw = tkq * rsqrt(float(p.hidden));
             float sgn = (raw > 0.0f) ? 1.0f : ((raw < 0.0f) ? -1.0f : 0.0f);
@@ -251,11 +254,11 @@ kernel void ngram_gate_scale_bf16(
             if (token_ids[tok] == p.pad_token_id) {
                 alpha = 0.0f;
             }
-            sm_k[0] = float(bfloat(alpha));
+            tg_out[2] = float(bfloat(alpha));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float alpha_bf = sm_k[0];
+    float alpha_bf = tg_out[2];
 
     // Pass 3: scale v in-place
     for (int i = int(tid) * 4; i < p.hidden; i += 256 * 4) {
@@ -273,6 +276,8 @@ struct NgramConvParams {
     int num_ngram;
     int conv_pad; // 6
     int B_seqs;
+    int record_trace; // 0 = normal (zero overhead), 1 = snapshot post-token state for b==0
+    int trace_cap;    // max j recorded into trace_buf
 };
 
 kernel void ngram_dilated_conv_silu_add_bf16(
@@ -282,6 +287,7 @@ kernel void ngram_dilated_conv_silu_add_bf16(
     device bfloat* conv_state_pool   [[buffer(3)]], // [max_batch, num_ngram, hidden, 6]
     device const SeqSpan* spans      [[buffer(4)]], // [B_seqs]
     constant NgramConvParams& p      [[buffer(5)]],
+    device bfloat* trace_buf         [[buffer(6)]], // [trace_cap, num_ngram, hidden, 6]
     uint2 gid                        [[thread_position_in_grid]])
 {
     int d = int(gid.x);
@@ -314,6 +320,18 @@ kernel void ngram_dilated_conv_silu_add_bf16(
 
         float acc = s0 * w0 + s2 * w1 + s4 * w2 + g * w3;
         s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = g;
+
+        if (p.record_trace != 0 && b == 0 && j < p.trace_cap) {
+            ulong tr_off = (((ulong(j) * ulong(p.num_ngram) + ulong(p.ngram_idx))
+                             * ulong(p.hidden) + ulong(d)) * ulong(p.conv_pad));
+            device bfloat* tr = trace_buf + tr_off;
+            tr[0] = bfloat(s0);
+            tr[1] = bfloat(s1);
+            tr[2] = bfloat(s2);
+            tr[3] = bfloat(s3);
+            tr[4] = bfloat(s4);
+            tr[5] = bfloat(s5);
+        }
 
         float co_bf = float(bfloat(acc));
         float delta = float(bfloat(silu_f32(co_bf)));

@@ -14,6 +14,7 @@ struct ServerConfig {
     int default_thinking_budget = 0;
     int default_thinking_reserve = 0;
     bool default_loop_guard = false;
+    bool default_enable_thinking = true;
 };
 
 class OpenAIServer {

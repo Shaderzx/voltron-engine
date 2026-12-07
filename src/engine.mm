@@ -62,6 +62,8 @@ struct ShortConvParams {
     int32_t num_conv_layers;
     int32_t conv_L_cache;
     int32_t B_seqs;
+    int32_t record_trace;
+    int32_t trace_cap;
 };
 
 struct NgramHashParams {
@@ -92,6 +94,8 @@ struct NgramConvParams {
     int32_t num_ngram;
     int32_t conv_pad;
     int32_t B_seqs;
+    int32_t record_trace;
+    int32_t trace_cap;
 };
 
 struct GpuSampleParam {
@@ -598,6 +602,14 @@ void VoltronEngine::shutdown() {
     metal_.free_buffer(meta_buf_);
     metal_.free_buffer(dump_row_buf_);
     metal_.free_buffer(argmax_tmp_buf_);
+    metal_.free_buffer(spec_conv_trace_);
+    metal_.free_buffer(spec_ngram_conv_trace_);
+    spec_swa_k_backup_.clear();
+    spec_swa_v_backup_.clear();
+    spec_trace_cap_ = 0;
+    spec_backup_slot_ = -1;
+    spec_backup_start_pos_ = -1;
+    spec_backup_k_ = 0;
     metal_.free_buffer(rope_full_inv_freq_);
     metal_.free_buffer(rope_swa_inv_freq_);
     metal_.free_buffer(active_weight_buf_);
@@ -659,7 +671,27 @@ bool VoltronEngine::alloc_scratch(std::string& err) {
     meta_buf_ = metal_.alloc_shared(8 * 1024 * 1024);
     argmax_tmp_buf_ = metal_.alloc_private(size_t(opts_.max_batch_size) * 64 * 8);
 
-    if (!x_buf_.mtl_buffer || !norm_buf_.mtl_buffer || !dump_row_buf_.mtl_buffer || !argmax_tmp_buf_.mtl_buffer || !q_buf_.mtl_buffer || !k_buf_.mtl_buffer ||
+    // O(1) Speculative decoding trace buffers (shared for instant ~3 us rollback memcpy)
+    spec_trace_cap_ = std::max(17, opts_.spec_draft_tokens + 2);
+    const size_t spec_conv_slot_bytes = size_t(std::max(1, cfg.num_conv_layers())) *
+                                        size_t(cfg.hidden_size) * size_t(cfg.conv_L_cache) * sizeof(uint16_t);
+    const size_t spec_ng_slot_bytes = size_t(std::max<size_t>(1, cfg.ngram_configs.size())) *
+                                      size_t(cfg.hidden_size) *
+                                      size_t(cfg.ngram_configs.empty() ? 6 : cfg.ngram_configs[0].conv_pad()) * sizeof(uint16_t);
+    spec_conv_trace_ = metal_.alloc_shared(size_t(spec_trace_cap_) * spec_conv_slot_bytes);
+    spec_ngram_conv_trace_ = metal_.alloc_shared(size_t(spec_trace_cap_) * spec_ng_slot_bytes);
+    if (spec_conv_trace_.cpu_ptr) std::memset(spec_conv_trace_.cpu_ptr, 0, spec_conv_trace_.length);
+    if (spec_ngram_conv_trace_.cpu_ptr) std::memset(spec_ngram_conv_trace_.cpu_ptr, 0, spec_ngram_conv_trace_.length);
+    const size_t swa_step_elems = size_t(std::max(1, cfg.num_sliding_attn_layers())) *
+                                  size_t(cfg.num_key_value_heads) * size_t(cfg.head_dim);
+    spec_swa_k_backup_.assign(size_t(spec_trace_cap_) * swa_step_elems, 0);
+    spec_swa_v_backup_.assign(size_t(spec_trace_cap_) * swa_step_elems, 0);
+    spec_backup_slot_ = -1;
+    spec_backup_start_pos_ = -1;
+    spec_backup_k_ = 0;
+
+    if (!x_buf_.mtl_buffer || !norm_buf_.mtl_buffer || !dump_row_buf_.mtl_buffer || !argmax_tmp_buf_.mtl_buffer ||
+        !spec_conv_trace_.mtl_buffer || !spec_ngram_conv_trace_.mtl_buffer || !q_buf_.mtl_buffer || !k_buf_.mtl_buffer ||
         !v_buf_.mtl_buffer || !attn_out_buf_.mtl_buffer || !gate_buf_.mtl_buffer || !bcx_buf_.mtl_buffer ||
         !conv_out_buf_.mtl_buffer || !mlp_gate_buf_.mtl_buffer || !mlp_up_buf_.mtl_buffer ||
         !mlp_out_buf_.mtl_buffer || !ngram_emb_buf_.mtl_buffer || !ngram_k_buf_.mtl_buffer ||
@@ -729,15 +761,15 @@ void VoltronEngine::encode_linear(
         } else if (M <= 4 || !allow_m4) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemv_bf16_smallm_fp32 : psos_.gemv_bf16_smallm_bf16);
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
                 [enc setBuffer:obuf offset:out_off + size_t(m0) * size_t(N) * out_elem_sz atIndex:2];
                 [enc setBytes:&mc length:sizeof(mc) atIndex:3];
                 [enc setBytes:&N length:sizeof(N) atIndex:4];
                 [enc setBytes:&K length:sizeof(K) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else if (M >= 64 && N >= 256) {
@@ -785,8 +817,8 @@ void VoltronEngine::encode_linear(
         } else if (M <= 4 || !allow_m4) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemv_q8_g64_fp32 : psos_.gemv_q8_g64_bf16);
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
@@ -794,7 +826,7 @@ void VoltronEngine::encode_linear(
                 [enc setBytes:&mc length:sizeof(mc) atIndex:4];
                 [enc setBytes:&N length:sizeof(N) atIndex:5];
                 [enc setBytes:&K length:sizeof(K) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else {
@@ -847,7 +879,7 @@ void VoltronEngine::encode_linear(
                 [enc setBytes:&N length:sizeof(N) atIndex:6];
                 [enc setBytes:&K length:sizeof(K) atIndex:7];
                 [enc setBytes:&gshift length:sizeof(gshift) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else {
@@ -889,8 +921,8 @@ void VoltronEngine::encode_linear(
         } else if (M <= 4 || !allow_m4) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(out_fp32 ? psos_.gemv_q6_g64_fp32 : psos_.gemv_q6_g64_bf16);
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w->extra_offset atIndex:2];
@@ -946,8 +978,8 @@ void VoltronEngine::encode_swiglu_up_gate(
         if (w1->dtype == DType::BF16) {
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)psos_.gemv_swiglu_bf16;
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w3->data_offset atIndex:2];
@@ -977,8 +1009,8 @@ void VoltronEngine::encode_swiglu_up_gate(
             }
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)psos_.gemv_swiglu_q8_g64;
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w1->scales_offset atIndex:2];
@@ -1054,8 +1086,8 @@ void VoltronEngine::encode_swiglu_up_gate(
             }
             id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)psos_.gemv_swiglu_q6_g64;
             [enc setComputePipelineState:pso];
-            for (int m0 = 0; m0 < M; m0 += 8) {
-                int mc = std::min(8, M - m0);
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
                 [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
                 [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
                 [enc setBuffer:wbuf offset:w1->extra_offset atIndex:2];
@@ -1219,7 +1251,8 @@ StepMetaLayout upload_batch_meta(
 
 // Helper: run full 24-layer + 6-Ngram + final norm + LM head (+ optional GPU sampling)
 // When dump == nullptr, executes in ONE SINGLE MTLCommandBuffer with ZERO mid-pass syncs!
-bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump) {
+bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump,
+                                   bool record_spec_trace) {
     @autoreleasepool {
         const auto& cfg = weights_.config;
         const int T = static_cast<int>(batch.token_ids.size());
@@ -1317,7 +1350,8 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                               norm_buf_, 0, bcx_buf_, 0, T, 3 * H, H, false);
                 barrier();
                 {
-                    ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B};
+                    ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B,
+                                       record_spec_trace ? 1 : 0, spec_trace_cap_};
                     [enc setComputePipelineState:as_pso(psos_.short_conv_fused_bf16)];
                     [enc setBuffer:mtl_buf(bcx_buf_) offset:0 atIndex:0];
                     [enc setBuffer:dwbuf offset:rl.conv_weight->data_offset atIndex:1];
@@ -1325,6 +1359,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                     [enc setBuffer:mtl_buf(conv_out_buf_) offset:0 atIndex:3];
                     [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
                     [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                    [enc setBuffer:mtl_buf(spec_conv_trace_) offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
@@ -1429,8 +1464,11 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
 
                 bool swa_needs_commit = false;
                 if (is_full) {
-                    if (batch.is_pure_decode && (max_pos + 1) >= 256) {
+                    const bool use_splitk = (batch.is_pure_decode || (record_spec_trace && T <= opts_.max_batch_size)) &&
+                                            (max_pos + 1) >= 256;
+                    if (use_splitk) {
                         int n_splits = std::min(MAX_ATTN_SPLITS, std::max(4, (max_pos + 1 + 63) / 64));
+                        ap.B_seqs = T;
                         ap.num_splits = n_splits;
                         [enc setComputePipelineState:as_pso(psos_.attn_full_splitk_pass1)];
                         [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
@@ -1445,7 +1483,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:9];
                         [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:10];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:11];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_splits, cfg.num_attention_heads, B)
+                        [enc dispatchThreadgroups:MTLSizeMake(n_splits, cfg.num_attention_heads, T)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         barrier();
 
@@ -1454,7 +1492,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
                         [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:2];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, B, 1)
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, T, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     } else {
                         [enc setComputePipelineState:as_pso(psos_.attn_full_single)];
@@ -1653,7 +1691,8 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                 barrier();
 
                 {
-                    NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                    NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B,
+                                        record_spec_trace ? 1 : 0, spec_trace_cap_};
                     [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
                     [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                     [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
@@ -1661,6 +1700,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                     [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
                     [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
                     [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                    [enc setBuffer:mtl_buf(spec_ngram_conv_trace_) offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
@@ -1769,7 +1809,8 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
                     {
-                        NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                        NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B,
+                                            record_spec_trace ? 1 : 0, spec_trace_cap_};
                         [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
                         [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                         [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
@@ -1777,6 +1818,7 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
                         [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
                         [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
                         [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                        [enc setBuffer:mtl_buf(spec_ngram_conv_trace_) offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
@@ -1926,7 +1968,7 @@ bool VoltronEngine::decode_step_sample(
                               norm_buf_, 0, bcx_buf_, 0, T, 3 * H, H, false);
                 barrier();
                 {
-                    ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B};
+                    ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B, 0, 0};
                     [enc setComputePipelineState:as_pso(psos_.short_conv_fused_bf16)];
                     [enc setBuffer:mtl_buf(bcx_buf_) offset:0 atIndex:0];
                     [enc setBuffer:dwbuf offset:rl.conv_weight->data_offset atIndex:1];
@@ -1934,6 +1976,7 @@ bool VoltronEngine::decode_step_sample(
                     [enc setBuffer:mtl_buf(conv_out_buf_) offset:0 atIndex:3];
                     [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
                     [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                    [enc setBuffer:mtl_buf(spec_conv_trace_) offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
@@ -2226,7 +2269,7 @@ bool VoltronEngine::decode_step_sample(
                 barrier();
 
                 {
-                    NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                    NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B, 0, 0};
                     [enc setComputePipelineState:as_pso(psos_.ngram_dilated_conv_silu_add_bf16)];
                     [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
                     [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
@@ -2234,6 +2277,7 @@ bool VoltronEngine::decode_step_sample(
                     [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
                     [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
                     [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                    [enc setBuffer:mtl_buf(spec_ngram_conv_trace_) offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
@@ -2366,8 +2410,36 @@ bool VoltronEngine::verify_tokens_logits(
     int start_pos,
     std::vector<float>& out_logits)
 {
+    const auto& cfg = weights_.config;
     const int k = static_cast<int>(tokens.size());
-    if (k <= 0 || seq.slot_id < 0) return false;
+    if (k <= 0 || k > spec_trace_cap_ || seq.slot_id < 0) return false;
+
+    // Back up ONLY the k SWA ring slots (start_pos + j) % W that this verify pass will overwrite (~1 us!)
+    const int num_swa = cfg.num_sliding_attn_layers();
+    const int n_kvh = cfg.num_key_value_heads;
+    const int W = cfg.sliding_window;
+    const int D = cfg.head_dim;
+    const auto* swa_k = static_cast<const uint16_t*>(kv_.swa_k_pool.cpu_ptr);
+    const auto* swa_v = static_cast<const uint16_t*>(kv_.swa_v_pool.cpu_ptr);
+    for (int j = 0; j < k; ++j) {
+        const int ring_pos = (start_pos + j) % W;
+        for (int ls = 0; ls < num_swa; ++ls) {
+            for (int kvh = 0; kvh < n_kvh; ++kvh) {
+                const size_t src_off = ((((size_t(seq.slot_id) * size_t(num_swa) + size_t(ls))
+                                         * size_t(n_kvh) + size_t(kvh))
+                                         * size_t(W) + size_t(ring_pos))
+                                         * size_t(D));
+                const size_t dst_off = (((size_t(j) * size_t(num_swa) + size_t(ls))
+                                         * size_t(n_kvh) + size_t(kvh))
+                                         * size_t(D));
+                std::memcpy(spec_swa_k_backup_.data() + dst_off, swa_k + src_off, size_t(D) * sizeof(uint16_t));
+                std::memcpy(spec_swa_v_backup_.data() + dst_off, swa_v + src_off, size_t(D) * sizeof(uint16_t));
+            }
+        }
+    }
+    spec_backup_slot_ = seq.slot_id;
+    spec_backup_start_pos_ = start_pos;
+    spec_backup_k_ = k;
 
     BatchInput batch;
     batch.token_ids = tokens;
@@ -2383,7 +2455,81 @@ bool VoltronEngine::verify_tokens_logits(
     batch.seq_lens_after = {start_pos + k};
     batch.is_pure_decode = false;
 
-    return forward_logits(batch, out_logits, nullptr);
+    return forward_logits(batch, out_logits, nullptr, /*record_spec_trace=*/true);
+}
+
+bool VoltronEngine::rollback_speculative(SeqState& seq, int start_pos, int consumed, int total_k) {
+    const auto& cfg = weights_.config;
+    if (consumed < 1 || consumed >= total_k || total_k > spec_trace_cap_ ||
+        seq.slot_id < 0 || seq.slot_id != spec_backup_slot_ ||
+        start_pos != spec_backup_start_pos_ || total_k != spec_backup_k_) {
+        return false;
+    }
+
+    const int new_len = start_pos + consumed;
+    // 1. Truncate full-attention KV pages & token_history to exact surviving length
+    kv_.truncate_to(seq, new_len);
+
+    // 2. Restore all 13 short-conv shift windows from post-(consumed-1) GPU trace (~2 us)
+    const size_t c_bytes = size_t(std::max(1, cfg.num_conv_layers())) *
+                           size_t(cfg.hidden_size) * size_t(cfg.conv_L_cache) * sizeof(uint16_t);
+    std::memcpy(static_cast<uint8_t*>(kv_.conv_state_pool.cpu_ptr) + size_t(seq.slot_id) * c_bytes,
+                static_cast<const uint8_t*>(spec_conv_trace_.cpu_ptr) + size_t(consumed - 1) * c_bytes,
+                c_bytes);
+
+    // 3. Restore all 6 N-gram dilated-conv shift windows from post-(consumed-1) GPU trace (~0.8 us)
+    if (!cfg.ngram_configs.empty()) {
+        const size_t n_ng = cfg.ngram_configs.size();
+        const int pad = cfg.ngram_configs[0].conv_pad();
+        const size_t nc_bytes = n_ng * size_t(cfg.hidden_size) * size_t(pad) * sizeof(uint16_t);
+        std::memcpy(static_cast<uint8_t*>(kv_.ngram_conv_state_pool.cpu_ptr) + size_t(seq.slot_id) * nc_bytes,
+                    static_cast<const uint8_t*>(spec_ngram_conv_trace_.cpu_ptr) + size_t(consumed - 1) * nc_bytes,
+                    nc_bytes);
+
+        // 4. Recompute 3-token N-gram history window directly from surviving token_history (~5 ns)
+        const int ctx_len = cfg.ngram_configs[0].context_len();
+        int32_t* hist = static_cast<int32_t*>(kv_.ngram_tok_hist_pool.cpu_ptr) +
+                        size_t(seq.slot_id) * n_ng * size_t(ctx_len);
+        for (size_t i = 0; i < n_ng; ++i) {
+            const int32_t eos = cfg.ngram_configs[i].eos_token_id;
+            for (int c = 0; c < ctx_len; ++c) {
+                const int hpos = new_len - (ctx_len - c);
+                hist[i * size_t(ctx_len) + size_t(c)] =
+                    (hpos >= 0 && hpos < static_cast<int>(seq.token_history.size()))
+                        ? seq.token_history[size_t(hpos)]
+                        : eos;
+            }
+        }
+    }
+
+    // 5. Restore ONLY the rejected SWA ring slots j = consumed .. total_k - 1 (~0.5 us)
+    const int num_swa = cfg.num_sliding_attn_layers();
+    const int n_kvh = cfg.num_key_value_heads;
+    const int W = cfg.sliding_window;
+    const int D = cfg.head_dim;
+    auto* swa_k = static_cast<uint16_t*>(kv_.swa_k_pool.cpu_ptr);
+    auto* swa_v = static_cast<uint16_t*>(kv_.swa_v_pool.cpu_ptr);
+    for (int j = consumed; j < total_k; ++j) {
+        const int ring_pos = (start_pos + j) % W;
+        for (int ls = 0; ls < num_swa; ++ls) {
+            for (int kvh = 0; kvh < n_kvh; ++kvh) {
+                const size_t dst_off = ((((size_t(seq.slot_id) * size_t(num_swa) + size_t(ls))
+                                         * size_t(n_kvh) + size_t(kvh))
+                                         * size_t(W) + size_t(ring_pos))
+                                         * size_t(D));
+                const size_t src_off = (((size_t(j) * size_t(num_swa) + size_t(ls))
+                                         * size_t(n_kvh) + size_t(kvh))
+                                         * size_t(D));
+                std::memcpy(swa_k + dst_off, spec_swa_k_backup_.data() + src_off, size_t(D) * sizeof(uint16_t));
+                std::memcpy(swa_v + dst_off, spec_swa_v_backup_.data() + src_off, size_t(D) * sizeof(uint16_t));
+            }
+        }
+    }
+
+    spec_backup_slot_ = -1;
+    spec_backup_start_pos_ = -1;
+    spec_backup_k_ = 0;
+    return true;
 }
 
 } // namespace voltron

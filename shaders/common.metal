@@ -257,6 +257,8 @@ kernel void rms_norm_res_add_norm_bf16(
     uint sg                          [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float sg_sums[8];
+    threadgroup float sg_sums2[8];
+    threadgroup float tg_out[2];
     ulong row_off = ulong(tgid) * ulong(hidden);
     device bfloat* xr = x + row_off;
     device const bfloat* opr = op_out + row_off;
@@ -274,10 +276,10 @@ kernel void rms_norm_res_add_norm_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             float tot = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
-            if (lane == 0) sg_sums[0] = rsqrt(tot / float(hidden) + eps);
+            if (lane == 0) tg_out[0] = rsqrt(tot / float(hidden) + eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        inv_rms_post = sg_sums[0];
+        inv_rms_post = tg_out[0];
     }
 
     // Pass 2: update residual x in-place AND accumulate sum_sq for next RMSNorm!
@@ -306,14 +308,14 @@ kernel void rms_norm_res_add_norm_bf16(
     }
 
     next_sum_sq = simd_sum(next_sum_sq);
-    if (lane == 0) sg_sums[sg] = next_sum_sq;
+    if (lane == 0) sg_sums2[sg] = next_sum_sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        float tot = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
-        if (lane == 0) sg_sums[0] = rsqrt(tot / float(hidden) + eps);
+        float tot = simd_sum((lane < 8) ? sg_sums2[lane] : 0.0f);
+        if (lane == 0) tg_out[1] = rsqrt(tot / float(hidden) + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms_next = sg_sums[0];
+    float inv_rms_next = tg_out[1];
 
     // Pass 3: write norm_out directly from registers (no reload of x for hidden <= 2048!)
     iter = 0;

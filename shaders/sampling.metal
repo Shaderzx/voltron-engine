@@ -115,6 +115,7 @@ kernel void sample_logits_kernel(
     }
     float peak = sm_val[0];
     int   best = sm_idx[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Greedy path (temperature <= 1e-6f)
     if (p.temperature <= 1e-6f) {
@@ -150,6 +151,7 @@ kernel void sample_logits_kernel(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     min_logit = sm_f[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float inv_temp = 1.0f / p.temperature;
 
@@ -227,6 +229,7 @@ kernel void sample_logits_kernel(
             } else {
                 khi = mid;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         tau_k = ordered_to_float(klo);
     }
@@ -259,6 +262,7 @@ kernel void sample_logits_kernel(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total_mass = sm_f[0];
     int   gt_count   = sm_i[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     int   eq_needed  = use_topk ? max(0, p.top_k - gt_count) : 0;
     if (use_topk && eq_needed > 0) {
         total_mass += float(eq_needed) * exp((tau_k - peak) * inv_temp);
@@ -291,6 +295,7 @@ kernel void sample_logits_kernel(
             } else {
                 phi = mid;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         tau = ordered_to_float(plo);
     }

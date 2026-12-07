@@ -125,20 +125,18 @@ kernel void qk_norm_rope_kv_store(
             v_pool_fp16[kv_base + d + half_dim] = half(v1);
         } else if (p.store_mode == 2) {
             // Full attention FP8_E4M3 paged KV + per-(token, head) scale
+            threadgroup float sg_kmax[2];
+            threadgroup float sg_vmax[2];
             float kf0 = float(rk0), kf1 = float(rk1);
             float kamax = simd_max(max(fabs(kf0), fabs(kf1)));
             float vamax = simd_max(max(fabs(v0), fabs(v1)));
             if (lane == 0) {
-                sg_reduce[sg] = kamax;
+                sg_kmax[sg] = kamax;
+                sg_vmax[sg] = vamax;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float k_scale = max(max(sg_reduce[0], sg_reduce[1]) / 448.0f, 1e-12f);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0) {
-                sg_reduce[sg] = vamax;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float v_scale = max(max(sg_reduce[0], sg_reduce[1]) / 448.0f, 1e-12f);
+            float k_scale = max(max(sg_kmax[0], sg_kmax[1]) / 448.0f, 1e-12f);
+            float v_scale = max(max(sg_vmax[0], sg_vmax[1]) / 448.0f, 1e-12f);
 
             int page_idx = pos / p.page_size;
             int page_off = pos % p.page_size;
@@ -388,12 +386,21 @@ kernel void attn_full_splitk_pass1(
     int pos = positions[b];
     int slot = seq_slots[b];
     int kv_len = pos + 1;
-
-    int chunk = (kv_len + p.num_splits - 1) / p.num_splits;
-    int t_start = split_id * chunk;
-    int t_end = min(kv_len, t_start + chunk);
+    int eff_splits = (kv_len < 256) ? 1 : min(p.num_splits, max(4, (kv_len + 63) / 64));
 
     ulong out_off = ((ulong(b) * ulong(p.num_q_heads) + ulong(qh)) * ulong(p.num_splits) + ulong(split_id)) * ulong(SPLIT_STRIDE_F);
+
+    if (split_id >= eff_splits) {
+        if (sg == 0 && lane == 0) {
+            split_buf[out_off]     = -INFINITY;
+            split_buf[out_off + 1] = 0.0f;
+        }
+        return;
+    }
+
+    int chunk = (kv_len + eff_splits - 1) / eff_splits;
+    int t_start = split_id * chunk;
+    int t_end = min(kv_len, t_start + chunk);
 
     if (t_start >= t_end) {
         if (sg == 0 && lane == 0) {
@@ -627,8 +634,9 @@ kernel void attn_swa_prefill(
         } else {
             int kv_tok = sp.tok_start + (t - sp.start_pos);
             ulong kv_base = (ulong(kv_tok) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(p.head_dim) + ulong(lane * 4);
-            k_vec = float4(*reinterpret_cast<device const bfloat4*>(k_buf + kv_base));
-            v_vec = float4(*reinterpret_cast<device const bfloat4*>(v_buf + kv_base));
+            // Match FP16 ring storage precision bit-for-bit with attn_swa_decode!
+            k_vec = float4(half4(float4(*reinterpret_cast<device const bfloat4*>(k_buf + kv_base))));
+            v_vec = float4(half4(float4(*reinterpret_cast<device const bfloat4*>(v_buf + kv_base))));
         }
 
         float score = simd_sum(dot(q_vec, k_vec)) * p.scale;

@@ -25,7 +25,7 @@ constexpr auto help=R"(voltron serve|run|bench|dump-logits --model PATH [--token
   bench        [--prompt-len 512] [--gen-len 128] [--batch 1,4,8,16,32] [--reps 6]
   dump-logits  --prompt-ids ID,ID,... --out FILE [--gen 16]
   Engine       [--kv-cache fp16|fp8] [--max-ctx 32768] [--max-batch 32] [--prefill-chunk 512]
-               [--no-ngram] [--no-prefix-cache] [--spec] [--spec-k 4]
+               [--no-ngram] [--no-prefix-cache] [--spec] [--spec-k 3]
   Generation   [--thinking-budget N] [--thinking-reserve N] [--loop-guard]
 )";
 
@@ -149,7 +149,7 @@ void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& schedule
             }
             auto start=std::chrono::steady_clock::now();
             for (auto& r : requests) scheduler.submit(r);
-            int64_t total=0;
+            int64_t total=0, spec_drafted=0, spec_accepted=0;
             double decode_ms=0;
             double max_ttft_ms=0;
             double min_ttft_ms=1e18;
@@ -158,6 +158,8 @@ void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& schedule
                 r->cv.wait(lock,[&]{return r->done;});
                 if (!r->error.empty()) throw std::runtime_error(r->error);
                 total+=r->stats.completion_tokens;
+                spec_drafted+=r->stats.spec_drafted;
+                spec_accepted+=r->stats.spec_accepted;
                 decode_ms=std::max(decode_ms,r->stats.decode_ms);
                 max_ttft_ms=std::max(max_ttft_ms,r->stats.ttft_ms);
                 min_ttft_ms=std::min(min_ttft_ms,r->stats.ttft_ms);
@@ -174,6 +176,10 @@ void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& schedule
                 row.set("prefill_tps",J::make_double(1000.*double(int64_t(count)*length)/max_ttft_ms));
             if (decode_ms>0)
                 row.set("decode_tps",J::make_double(1000.*std::max<int64_t>(0,total-count)/decode_ms));
+            if (a.values.contains("--spec")) {
+                row.set("spec_drafted",J::make_int(spec_drafted));
+                row.set("spec_accepted",J::make_int(spec_accepted));
+            }
             std::cout << row.dump() << '\n';
         }
     }
@@ -277,6 +283,7 @@ int main(int argc,char** argv) {
             cfg.default_thinking_budget=args.number("--thinking-budget",0,0);
             cfg.default_thinking_reserve=args.number("--thinking-reserve",0,0);
             cfg.default_loop_guard=args.values.contains("--loop-guard");
+            cfg.default_enable_thinking=!args.values.contains("--no-thinking");
             OpenAIServer server(engine,tok,scheduler,cfg);
             std::signal(SIGINT,interrupt); std::signal(SIGTERM,interrupt);
             std::jthread watcher([&](std::stop_token stop) {

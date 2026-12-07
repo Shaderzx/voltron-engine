@@ -40,15 +40,6 @@ void record_input(SeqState& s, int start, const int32_t* ids, int n) {
         throw std::runtime_error("engine token history is inconsistent with completed batch");
     s.seq_len = start + n;
 }
-void prefill(VoltronEngine& engine, SeqState& s, const int32_t* ids, int count) {
-    const int start = s.seq_len;
-    if (!engine.kv().ensure_pages(s, start + count)) throw std::runtime_error("KV pool exhausted");
-    BatchInput batch;
-    append_input(batch, s, ids, count);
-    std::vector<float> unused;
-    if (!engine.forward_logits(batch, unused)) throw std::runtime_error("prefill failed");
-    record_input(s, start, ids, count);
-}
 } // namespace
 
 ContinuousScheduler::ContinuousScheduler(VoltronEngine& engine, const Tokenizer& tok)
@@ -252,7 +243,11 @@ void ContinuousScheduler::loop() {
                     auto& r = *a.req;
                     record_input(a.state, it.start, r.prompt_tokens.data() + a.prefill_cursor, it.n);
                     a.prefill_cursor += it.n;
-                    if (it.save && a.prefill_cursor == it.checkpoint) kv.save_prefix_snapshot(engine_.metal(), a.state);
+                    if (it.save && (a.prefill_cursor == it.checkpoint ||
+                                    (a.prefill_cursor > 0 && a.prefill_cursor < it.checkpoint &&
+                                     (a.prefill_cursor % 1024) == 0))) {
+                        kv.save_prefix_snapshot(engine_.metal(), a.state);
+                    }
                     a.prefill_done = (a.prefill_cursor == r.stats.prompt_tokens - 1);
                     r.stats.prefill_ms += elapsed;
                 }
@@ -284,9 +279,10 @@ void ContinuousScheduler::loop() {
                 int start = a.state.seq_len;
                 const int k = std::min({opts.spec_draft_tokens, opts.max_context-start-1,
                                         r.params.max_tokens-a.generated_count-1});
-                auto history = a.state.token_history;
-                history.push_back(a.pending_decode_token.front());
-                auto draft = SuffixDrafter::propose(history, k);
+                // Avoid copying token_history on draft misses; require >=3-token suffix match to avoid false prose triggers
+                a.state.token_history.push_back(a.pending_decode_token.front());
+                auto draft = SuffixDrafter::propose(a.state.token_history, k, 3, 8);
+                a.state.token_history.pop_back();
                 if (!draft.empty()) {
                     auto inputs = a.pending_decode_token;
                     inputs.insert(inputs.end(), draft.begin(), draft.end());
@@ -296,8 +292,12 @@ void ContinuousScheduler::loop() {
                         logits.size() != inputs.size()*engine_.config().vocab_size)
                         throw std::runtime_error("speculative verification failed");
                     record_input(a.state, start, inputs.data(), int(inputs.size()));
+                    std::vector<int32_t> verify_hist;
+                    if (r.params.repetition_penalty != 1.0f) {
+                        verify_hist.assign(a.state.token_history.begin(), a.state.token_history.begin() + start + 1);
+                    }
                     auto result = verify_speculative_step(logits.data(), engine_.config().vocab_size,
-                                                          draft, r.params, history, a.generated_count);
+                                                          draft, r.params, verify_hist, a.generated_count);
                     r.stats.spec_drafted += int(draft.size());
                     int consumed = 0;
                     for (size_t i = 0; i < result.accepted_tokens.size(); ++i) {
@@ -308,21 +308,9 @@ void ContinuousScheduler::loop() {
                         if (!a.req || a.pending_decode_token.front() != expected) break;
                     }
                     if (a.req && size_t(consumed) < inputs.size()) {
-                        kv.truncate_to(a.state, start + consumed);
-                        // The public truncate API can drop pages, but has no recurrent
-                        // checkpoint contract. Reconstruct the surviving hybrid state.
-                        auto retained = std::move(history);
-                        retained.insert(retained.end(), inputs.begin()+1, inputs.begin()+consumed);
-                        kv.free_slot(a.state.slot_id, a.state);
-                        a.state = {};
-                        a.state.slot_id = kv.alloc_slot();
-                        if (a.state.slot_id < 0) throw std::runtime_error("rollback slot unavailable");
-                        if (opts.enable_prefix_cache && r.use_prefix_cache)
-                            kv.try_restore_prefix(engine_.metal(), a.state, retained);
-                        while (a.state.seq_len < int(retained.size())) {
-                            int n = std::min(chunk, int(retained.size()) - a.state.seq_len);
-                            prefill(engine_, a.state, retained.data()+a.state.seq_len, n);
-                        }
+                        // O(1) ~3.5 us GPU recurrent-state & SWA ring rollback!
+                        if (!engine_.rollback_speculative(a.state, start, consumed, int(inputs.size())))
+                            throw std::runtime_error("speculative rollback failed");
                     }
                     verified = true;
                 }

@@ -16,6 +16,8 @@ struct ShortConvParams {
     int num_conv_layers;
     int conv_L_cache; // 7 (state stores K-1 = 6 previous bx values at indices 0..5)
     int B_seqs;
+    int record_trace; // 0 = normal (zero overhead), 1 = snapshot post-token state for b==0
+    int trace_cap;    // max j recorded into trace_buf
 };
 
 kernel void short_conv_fused_bf16(
@@ -25,6 +27,7 @@ kernel void short_conv_fused_bf16(
     device bfloat* conv_out          [[buffer(3)]], // [T, hidden]
     device const SeqSpan* spans      [[buffer(4)]], // [B_seqs]
     constant ShortConvParams& p      [[buffer(5)]],
+    device bfloat* trace_buf         [[buffer(6)]], // [trace_cap, num_conv, hidden, conv_L_cache]
     uint2 gid                        [[thread_position_in_grid]])
 {
     int d = int(gid.x);
@@ -73,6 +76,19 @@ kernel void short_conv_fused_bf16(
 
         // Shift window by 1
         s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = bx;
+
+        // Optional O(1) speculative rollback trace (uniformly bypassed on normal decode/prefill)
+        if (p.record_trace != 0 && b == 0 && j < p.trace_cap) {
+            ulong tr_off = (((ulong(j) * ulong(p.num_conv_layers) + ulong(p.conv_idx))
+                             * ulong(p.hidden) + ulong(d)) * ulong(p.conv_L_cache));
+            device bfloat* tr = trace_buf + tr_off;
+            tr[0] = bfloat(s0);
+            tr[1] = bfloat(s1);
+            tr[2] = bfloat(s2);
+            tr[3] = bfloat(s3);
+            tr[4] = bfloat(s4);
+            tr[5] = bfloat(s5);
+        }
 
         // Exact BF16 y = C * conv_out
         float co_bf = float(bfloat(acc));

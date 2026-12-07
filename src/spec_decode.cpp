@@ -59,6 +59,46 @@ int32_t sample_logits_exact(const float* logits, int vocab, const SamplingParams
         }
         return best;
     }
+    // Pure temperature path (top_k <= 0 && top_p >= 1): match GPU sample_logits_kernel float32 256-chunk scan bit-for-bit!
+    if ((p.top_k <= 0 || p.top_k >= vocab) && p.top_p >= 1.0f) {
+        const float peak_f = logits[best];
+        const float inv_temp = 1.0f / p.temperature;
+        const int chunk = (vocab + 255) / 256;
+        float chunk_sums[256];
+        float total = 0.0f;
+        for (int t = 0; t < 256; ++t) {
+            int s0 = t * chunk;
+            int e0 = std::min(vocab, s0 + chunk);
+            float csum = 0.0f;
+            for (int i = s0; i < e0; ++i) {
+                csum += std::exp((logits[i] - peak_f) * inv_temp);
+            }
+            chunk_sums[t] = csum;
+            total += csum;
+        }
+        const float draw = philox_uniform(p.seed, step, 0) * total;
+        float cum = 0.0f;
+        int target_t = 255;
+        for (int t = 0; t < 256; ++t) {
+            if (draw < cum + chunk_sums[t] || t == 255) {
+                target_t = t;
+                break;
+            }
+            cum += chunk_sums[t];
+        }
+        const int s0 = target_t * chunk;
+        const int e0 = std::min(vocab, s0 + chunk);
+        int chosen = e0 - 1;
+        for (int i = s0; i < e0; ++i) {
+            cum += std::exp((logits[i] - peak_f) * inv_temp);
+            if (draw < cum) {
+                chosen = i;
+                break;
+            }
+        }
+        if (lp) *lp = (logits[chosen] - peak_f) * inv_temp - std::log(total);
+        return chosen;
+    }
     std::vector<int32_t> ids(vocab);
     std::iota(ids.begin(), ids.end(), 0);
     const auto higher = [&](int a, int b) {

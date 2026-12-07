@@ -106,7 +106,7 @@ private:
 
     // Prefix cache (LRU list of exact hybrid prefix checkpoints)
     std::list<PrefixSnapshot> prefix_lru_;
-    size_t max_prefix_entries_ = 32;
+    size_t max_prefix_entries_ = 64;
 
     void retain_page(int32_t pid);
     void release_page(int32_t pid);
