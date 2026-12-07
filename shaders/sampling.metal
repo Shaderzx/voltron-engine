@@ -231,6 +231,7 @@ kernel void sample_logits_kernel(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        if (klo > hi) klo = hi;
         tau_k = ordered_to_float(klo);
     }
 
@@ -297,6 +298,7 @@ kernel void sample_logits_kernel(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        if (plo > hi) plo = hi;
         tau = ordered_to_float(plo);
     }
 

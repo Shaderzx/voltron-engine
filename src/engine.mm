@@ -457,28 +457,30 @@ bool VoltronEngine::resolve_weights_and_psos(std::string& err) {
 
     resolved_ngrams_.assign(cfg.ngram_configs.size(), ResolvedNgram{});
     bool any_ngram = false;
-    for (int i = 0; i < static_cast<int>(cfg.ngram_configs.size()); ++i) {
-        const auto& nc = cfg.ngram_configs[i];
-        const std::string np = "ngram." + std::to_string(i) + ".";
-        auto& rn = resolved_ngrams_[i];
-        rn.table = weights_.find(np + "table.weight");
-        if (!rn.table) continue;
-        any_ngram = true;
-        rn.multipliers = req_w(np + "layer_multipliers");
-        rn.vocab_sizes = req_w(np + "head_vocab_sizes");
-        rn.head_offsets = req_w(np + "head_offsets");
-        rn.key_proj = req_w(np + "key_proj.weight");
-        rn.value_proj = req_w(np + "value_proj.weight");
-        rn.norm_key = req_w(np + "norm_key.weight");
-        rn.norm_query = req_w(np + "norm_query.weight");
-        rn.conv_weight = req_w(np + "conv.weight");
-        if (!rn.multipliers || !rn.vocab_sizes || !rn.head_offsets ||
-            !rn.key_proj || !rn.value_proj || !rn.norm_key || !rn.norm_query || !rn.conv_weight) return false;
-        rn.domain_norm = nc.use_domain_gate ? req_w(np + "domain_norm.weight") : rn.norm_query;
-        rn.domain_gate_w = nc.use_domain_gate ? req_w(np + "domain_gate.weight") : rn.norm_query;
-        rn.domain_gate_b = nc.use_domain_gate ? req_w(np + "domain_gate.bias") : rn.norm_query;
-        if (!rn.domain_norm || !rn.domain_gate_w || !rn.domain_gate_b) return false;
-        mark_dt(rn.key_proj); mark_dt(rn.value_proj);
+    if (opts_.enable_ngram) {
+        for (int i = 0; i < static_cast<int>(cfg.ngram_configs.size()); ++i) {
+            const auto& nc = cfg.ngram_configs[i];
+            const std::string np = "ngram." + std::to_string(nc.layer_index) + ".";
+            auto& rn = resolved_ngrams_[i];
+            rn.table = req_w(np + "table.weight");
+            if (!rn.table) return false;
+            any_ngram = true;
+            rn.multipliers = req_w(np + "layer_multipliers");
+            rn.vocab_sizes = req_w(np + "head_vocab_sizes");
+            rn.head_offsets = req_w(np + "head_offsets");
+            rn.key_proj = req_w(np + "key_proj.weight");
+            rn.value_proj = req_w(np + "value_proj.weight");
+            rn.norm_key = req_w(np + "norm_key.weight");
+            rn.norm_query = req_w(np + "norm_query.weight");
+            rn.conv_weight = req_w(np + "conv.weight");
+            if (!rn.multipliers || !rn.vocab_sizes || !rn.head_offsets ||
+                !rn.key_proj || !rn.value_proj || !rn.norm_key || !rn.norm_query || !rn.conv_weight) return false;
+            rn.domain_norm = nc.use_domain_gate ? req_w(np + "domain_norm.weight") : rn.norm_query;
+            rn.domain_gate_w = nc.use_domain_gate ? req_w(np + "domain_gate.weight") : rn.norm_query;
+            rn.domain_gate_b = nc.use_domain_gate ? req_w(np + "domain_gate.bias") : rn.norm_query;
+            if (!rn.domain_norm || !rn.domain_gate_w || !rn.domain_gate_b) return false;
+            mark_dt(rn.key_proj); mark_dt(rn.value_proj);
+        }
     }
 
     auto load_pso = [&](void*& slot, const char* fn) -> bool {

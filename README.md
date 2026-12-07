@@ -27,7 +27,7 @@ build/voltron:
   - Persistent `MTLBinaryArchive` PSO cache (`~/.cache/voltron-engine/`) for **~0.82s warm startup** on `Q4_G64-NG8`.
 - **O(1) ~3.5 µs Hybrid-State Speculative Rollback (Bit-for-Bit Lossless):**
   - Captures per-step GPU shift-window traces for all 13 short-conv layers and 6 N-gram dilated-conv layers + targeted SWA ring slot backup, enabling O(1) rollback independent of prompt length (works identically at 512 tokens or 256K context).
-  - Default `--spec --spec-k 3` uses zero-spill scalar Small-M GEMV with bit-identical FMA ordering to `M=1`, reaching **402.8 tok/s (2.17×)** on code edits while passing `Ashhart/output-parity` **24/24 `PARITY: IDENTICAL`** across 2,155 raw token bytes (greedy and sampled). Opt-in `--spec-k 8` reaches **498.1 tok/s (2.69×)**.
+  - Default `--spec --spec-k 3` uses zero-spill scalar Small-M GEMV with bit-identical FMA ordering to `M=1` and a CPU verifier mirroring the GPU Metal sampling kernel bit-for-bit (including greedy, pure-temperature, `top_k`, `top_p`, and `>512`-candidate flat-distribution fallbacks). Reaches **1.49×–2.17×** (`279–403 tok/s`) on code-edit/refactor workloads while passing `Ashhart/output-parity` **24/24 `PARITY: IDENTICAL`** across 2,155 token positions (7,958 raw UTF-8 bytes per arm). Opt-in `--spec-k 8` reaches **498.1 tok/s (2.69×)** on high-overlap identifier renames.
 - **Exact Hybrid Prefix Caching & Full OpenAI API Server:**
   - Snapshots both refcounted paged full-attention KV blocks and compact recurrent states (conv + SWA + N-gram) at 1024-token and page-aligned boundaries (**99.4% hit rate, 37.5× prefill speedup**, 24/24 `PARITY: IDENTICAL`).
   - Full `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, SSE streaming, logprobs with raw UTF-8 token bytes, single/parallel/multi-turn tool calling, and `--thinking-budget` / `--thinking-reserve` / `--loop-guard` / `--no-thinking`.
@@ -52,45 +52,49 @@ All benchmarks run on AC power (`powermode 2`), serialized on GPU, **full 3.035B
 
 ### Lossless Speculative Decoding (`q4_g64-ng8`, O(1) ~3.5 µs GPU Rollback)
 
+Speedup depends on suffix overlap between prompt and output (always 100% bit-exact):
+
 | Workload | Plain (`c1`) | `--spec --spec-k 3` *(Bit-Exact Default)* | `--spec --spec-k 8` *(Opt-In)* | Output Parity (`k=3`) |
 |---|---:|---:|---:|---|
-| Python code refactor (`T=0.0` / `T=0.7`) | 190.9 / 186.0 tok/s | **394.4 / 402.8 tok/s (2.07× / 2.17×)** | **469.7 / 498.1 tok/s (2.48× / 2.69×)** | **100% Exact** |
+| Python identifier-rename refactor (`T=0.0` / `T=0.7`) | 190.9 / 186.0 tok/s | **394.4 / 402.8 tok/s (2.07× / 2.17×)** | **469.7 / 498.1 tok/s (2.48× / 2.69×)** | **100% Exact** |
+| Python rename + full type-annotation refactor (`T=0.0`) | 187.9 tok/s | **279.2 tok/s (1.49×)** | — | **100% Exact** |
 | JSON transformation (`T=0.0` / `T=0.7`) | 192.1 / 182.1 tok/s | **369.5 / 370.6 tok/s (1.92× / 2.04×)** | **413.8 / 418.9 tok/s (2.18× / 2.25×)** | **100% Exact** |
 | Non-repetitive prose (`T=0.0` / `T=0.7`) | 198.6 / 190.7 tok/s | 195.5 / 189.5 tok/s (0.98× / 0.99×) | 192.2 / 183.0 tok/s (0.97× / 0.96×) | **100% Exact** |
 
 ### Long-Context Verification (32K, 128K, and Full 256K Context on `q4_g64-ng8`)
 
-Measured with `--max-ctx 262144 --max-batch 4` using 3 random 8-digit passcodes inserted at 20%, 50%, and 85% depth (`tools/bench_suite.py`):
+Measured using 3 random 8-digit passcodes inserted at 20%, 50%, and 85% depth (`tools/bench_suite.py`, `--max-ctx 262144 --max-batch 4` for the 32K–256K sweep; KV pool allocation is `12.05 GiB` for FP16 KV and `6.12 GiB` for FP8 KV at `262144 × 4` pages):
 
-| KV Mode | Total Footprint | Context | Prompt Tokens | Prefill Time (Speed) | Decode Speed | Needles Retrieved |
+| KV Mode | Allocated Footprint (`--max-ctx 262144 --max-batch 4`) | Context | Prompt Tokens | Prefill Time (Speed) | Decode Speed | Needles Retrieved |
 |---|---:|---:|---:|---:|---:|---|
-| **FP16 KV** | **13.0 GB** | 32K | 32,409 | 12.78 s (**2,535 tok/s**) | **127.7 tok/s** | **3/3 exact in order** |
-| **FP16 KV** | **13.0 GB** | 128K (50%) | 130,815 | 141.99 s (**921 tok/s**) | **63.1 tok/s** | 1/3 exact (20% depth, 104K tokens back) |
-| **FP16 KV** | **13.0 GB** | 256K (100%) | 261,891 | 518.83 s (**505 tok/s**) | **37.0 tok/s** | 2/3 exact (210K & 40K tokens back) |
-| **FP8 E4M3 KV** | **7.48 GB** | 32K | 32,530 | 12.70 s (**2,561 tok/s**) | **116.5 tok/s** | **3/3 exact in order** |
-| **FP8 E4M3 KV** | **7.48 GB** | 128K (50%) | 130,726 | 148.25 s (**882 tok/s**) | **41.6 tok/s** | **3/3 exact in order** |
-| **FP8 E4M3 KV** | **7.48 GB** | 256K (100%) | 261,862 | 546.59 s (**479 tok/s**) | **24.0 tok/s** | 2/3 exact (131K & 40K tokens back) |
+| **FP16 KV** | **12.1 GiB** *(4.2 GiB physical @ 64K cap)* | 32K | 32,409 | 12.78 s (**2,535 tok/s**) | **127.7 tok/s** | **3/3 exact in order** |
+| **FP16 KV** | **12.1 GiB** | 128K (50%) | 130,815 | 141.99 s (**921 tok/s**) | **63.1 tok/s** | 1/3 exact (20% depth, 104K tokens back) |
+| **FP16 KV** | **12.1 GiB** | 256K (100%) | 261,891 | 518.83 s (**505 tok/s**) | **37.0 tok/s** | 2/3 exact (210K & 40K tokens back) |
+| **FP8 E4M3 KV** | **7.0 GiB** *(2.7 GiB physical @ 64K cap)* | 32K | 32,530 | 12.70 s (**2,561 tok/s**) | **116.5 tok/s** | **3/3 exact in order** |
+| **FP8 E4M3 KV** | **7.0 GiB** | 128K (50%) | 130,726 | 148.25 s (**882 tok/s**) | **41.6 tok/s** | **3/3 exact in order** |
+| **FP8 E4M3 KV** | **7.0 GiB** | 256K (100%) | 261,862 | 546.59 s (**479 tok/s**) | **24.0 tok/s** | 2/3 exact (131K & 40K tokens back) |
 
-*Note: 256K partial recall (2/3 passcodes) reflects the 1.7B model's own long-context attention dilution under `--no-thinking`; engine memory stayed at 7.48–13.0 GB (well within the 55.66 GB Metal working set) with zero errors.*
+*Note: Raw benchmark logs under `benchmarks/` are gitignored to keep the repository lightweight; reproduce any row locally via `tools/bench_suite.py` or `./build/voltron bench`. At `--max-ctx 65536 --max-batch 4`, independent 32K verification measured `2,554.9 / 131.6 tok/s` (`4.2 GiB` physical, 3/3 needles) on FP16 KV and `2,549.1 / 115.3 tok/s` (`2.7 GiB` physical, 3/3 needles) on FP8 KV. Partial recall at 256K (2/3 passcodes) reflects the 1.7B model's own long-context attention dilution under `--no-thinking`; Metal footprint stayed well within the 51.8 GiB (55.66 GB) Metal working set with zero errors.*
 
 ---
 
 ## Numerical Parity & Ashhart Audit Verdicts
 
-- **PyTorch BF16 Reference Parity (`tools/verify_parity.py`):**
-  - All 24 layers match PyTorch CPU BF16 (`max_head_abs <= 0.0195`, `max_norm_rel <= 0.0103`), full 128K-vocab logit cosine similarity **`0.99978–0.99987`** (both `no_ngram` and `with_ngram`), 100% exact BPE tokenizer parity across 44,375 tokens / 345 strings, and 288/288 golden N-gram hash indices matched.
-  - Note: On `math_think`, token 15 (`no_ngram`) and token 29 (`with_ngram`) flip on a tight BF16 top-2 logit tie due to hardware reduction ordering; all 24 layer snapshots and top-16 logit overlaps pass.
+- **PyTorch BF16 Reference Parity (`tools/gen_golden_ref.py` + `tools/verify_parity.py`):**
+  - All 24 layers match PyTorch CPU BF16 (`max_head_abs <= 0.0195`, `max_norm_rel <= 0.0103`), full 128K-vocab logit cosine similarity **`0.99975–0.99997`** across step 0, step 1, and late teacher-forced step 31 (`math_think` step 31: `0.999967` without N-gram, `0.999958` with N-gram).
+  - **5 of 6** golden greedy traces match PyTorch CPU BF16 **100% token-for-token** (`no_ngram`: `math_nothink` 2/2, `math_think` 32/32, `code_raw` 24/24; `with_ngram`: `math_nothink` 8/8, `code_raw` 24/24). On `with_ngram/math_think`, tokens 0–29 match exactly; at step 30, PyTorch BF16 ties token IDs `37` and `550` at `24.625` (`margin = 0.0`) and picks `37`, whereas Metal selects `550` by `0.0075` (`cosine = 0.99988`), and late teacher-forced step 31 passes (`16/16` top-16 overlap, `cosine = 0.999958`).
+  - Core unit test (`./build/test_voltron_core`): passes JSON round-trip, chat/tool rendering, 9 golden tokenizer parity strings (`168` token IDs), 359 VBIN / 287 raw backbone tensor checks, and `288/288` golden N-gram hash indices.
 - **`Ashhart/output-parity` (`--logprobs`, 24 cells = 12 greedy + 12 sampled, seeds `0,1`, temps `0,0.8`):**
-  - Speculative (`--spec-k 3`) vs plain: **`PARITY: IDENTICAL (24 of 24)`** (2,155 raw token bytes, exit 0)
-  - Hybrid prefix cache ON vs OFF: **`PARITY: IDENTICAL (24 of 24)`** (2,155 raw token bytes, exit 0)
-  - Concurrent (`c4` under 573 overlapping background requests) vs idle: **`PARITY: IDENTICAL (24 of 24)`** (2,206 raw token bytes, exit 0)
+  - Speculative (`--spec-k 3`) vs plain: **`PARITY: IDENTICAL (24 of 24)`** (`2,155` token positions, `7,958` raw UTF-8 bytes per arm, exit 0), plus verified bit-exact on filtered `top_k`/`top_p` and flat `>512`-candidate distributions (`seed=6, temp=1e6, top_p=0.99`) with active speculative drafting.
+  - Hybrid prefix cache ON vs OFF: **`PARITY: IDENTICAL (24 of 24)`** (`2,155` token positions, `7,958` raw UTF-8 bytes per arm, exit 0).
+  - Concurrent (`c4` under overlapping background requests) vs idle: **`PARITY: IDENTICAL (24 of 24)`** (`2,206` token positions, `8,283` raw UTF-8 bytes per arm, exit 0).
 - **`Ashhart/local-coder-overclock`:**
   - `lint-template`: **`TEMPLATE: CLEAN`** (exit 0)
   - `probe-tools`: **`TOOLS: PASS`** — single call, parallel calls, and multi-turn `role: "tool"` round-trip (exit 0)
   - `probe-cache`: **`CACHE: HEALTHY`** — 99.4% cached (`1,057.6 ms -> 28.2 ms` = **37.5×** speedup; bust control 0.0%, exit 0)
 - **`Ashhart/quant-autopsy` (8 quants on frozen 4K–32K procedural suite, `sha256=97fd406e25e1...`):**
   - **100.0% Retention vs BF16, 100.0% Tool Calling, 100.0% JSON Schema, and 0.0% Sycophancy Flip** across all 8 quants (`bf16`, `q8_g64`, `q6_g64`, `q4_g64_lm8`, `q4_g32`, `q4_g64`, `q4_g64-ng8`, `q4_g64-ng8+kv-fp8`), zero collapse breakpoints.
-  - `q4_g64-ng8` = **PARETO** frontier winner (`4.30 GiB`, `191.7 tok/s`); `q4_g64-ng8+kv-fp8` (`189.9 tok/s`) & `q8_g64` (`127.2 tok/s`) = **`LOSSLESS_TIER`**.
+  - `q4_g64-ng8+kv-fp8` (`4.30 GiB`, `189.9 tok/s`, `61.1%`, `eff_ctx=4096`) and `q8_g64` (`7.86 GiB`, `127.2 tok/s`, `61.1%`, `eff_ctx=4096`) earn **`LOSSLESS_TIER`**. `q4_g64-ng8` (`4.30 GiB`, `191.7 tok/s`, `55.6%`) is the speed/size Pareto frontier winner; `quant_autopsy` tags it `DEGRADED` solely because its `effective_context: 0` matches `bf16`'s own `0` (`50.0%` overall) on the 4K context-cliff case.
 - **`Ashhart/think-governor` (4-tier calibration ladder on `q4_g64-ng8`):**
   - `trivial` & `loop_trap`: `--no-thinking` hits **100.0%** accuracy (`0` think tokens, 100% saved, `0` loops, `0` empty).
   - `medium`: `--thinking-budget 1024` hits **100.0%** accuracy (`452` median think tokens, `0` loops, `0` empty).
@@ -122,13 +126,13 @@ hf download Akahsizrr/voltron-1.2-mini --local-dir ./models/voltron-1.2-mini
 
 # Pack the recommended Pareto profile (4.30 GiB: Q4_G64 dense + INT8 N-gram tables)
 python3 tools/pack_weights.py \
-  --hf-dir ./models/voltron-1.2-mini \
-  --out ./models/voltron-1.2-mini-q4_g64-ng8.vbin \
-  --profile q4_g64 \
-  --ngram-dtype int8_row
+  --model-dir ./models/voltron-1.2-mini \
+  --output ./models/voltron-1.2-mini-q4_g64-ng8.vbin \
+  --quant q4_g64 \
+  --ngram-int8
 ```
 
-Supported `--profile` values: `bf16`, `q8_g64`, `q6_g64`, `q4_g64`, `q4_g32`, `q4_g64_lm8` (optionally `--ngram-dtype int8_row`).
+Supported `--quant` values: `bf16`, `q8_g64`, `q6_g64`, `q4_g64`, `q4_g32`, `q4_g64_lm8` (plus optional `--ngram-int8`).
 
 ### 3. Run CLI, Benchmark, or OpenAI-Compatible Server
 
@@ -148,7 +152,7 @@ Supported `--profile` values: `bf16`, `q8_g64`, `q6_g64`, `q4_g64`, `q4_g32`, `q
   --spec --spec-k 3 \
   --thinking-budget 512 --thinking-reserve 384 --loop-guard
 
-# Full 256K context in 7.48 GB total footprint (FP8 E4M3 KV cache)
+# Full 256K context in ~7.0 GiB allocated footprint (FP8 E4M3 KV cache)
 ./build/voltron serve \
   --model ./models/voltron-1.2-mini-q4_g64-ng8.vbin \
   --tokenizer ./models/voltron-1.2-mini/tokenizer.json \

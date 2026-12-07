@@ -1,7 +1,9 @@
 #include "spec_decode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -11,6 +13,47 @@
 // Return lane zero. The uniform uses its upper 24 bits times 2^-24, exactly
 // representable in binary32 and strictly below one on both CPU and Metal.
 namespace voltron {
+
+namespace {
+
+inline uint32_t float_to_ordered(float f) {
+    uint32_t u = std::bit_cast<uint32_t>(f);
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+inline float ordered_to_float(uint32_t u) {
+    uint32_t mask = (u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return std::bit_cast<float>(u ^ mask);
+}
+
+// Mirror GPU sample_logits_kernel's exact 256-thread (8 simdgroups x 32 lanes) float32 reduction
+template <typename Pred>
+float reduce_256_mass_f32(const float* logits, const float* weights, int vocab, Pred pred, int* out_count = nullptr) {
+    float sg_sums[8] = {};
+    int total_cnt = 0;
+    for (int sg = 0; sg < 8; ++sg) {
+        float sg_s = 0.0f;
+        for (int lane = 0; lane < 32; ++lane) {
+            int tid = sg * 32 + lane;
+            float lsum = 0.0f;
+            for (int i = tid; i < vocab; i += 256) {
+                if (pred(logits[i])) {
+                    lsum += weights[i];
+                    ++total_cnt;
+                }
+            }
+            sg_s += lsum;
+        }
+        sg_sums[sg] = sg_s;
+    }
+    float total = 0.0f;
+    for (int sg = 0; sg < 8; ++sg) total += sg_sums[sg];
+    if (out_count) *out_count = total_cnt;
+    return total;
+}
+
+} // namespace
 
 uint32_t philox_u32(uint64_t seed, uint32_t step, uint32_t stream_id) {
     uint32_t a = step, b = stream_id, c = 0, d = 0;
@@ -48,21 +91,33 @@ int32_t sample_logits_exact(const float* logits, int vocab, const SamplingParams
         }
         logits = adjusted.data();
     }
-    const auto best = int(std::max_element(logits, logits + vocab) - logits);
-    const double peak = logits[best];
-    if (!std::isfinite(peak)) throw std::runtime_error("non-finite peak logit");
+    int best = 0;
+    float peak_f = -std::numeric_limits<float>::infinity();
+    float min_logit = std::numeric_limits<float>::infinity();
+    for (int i = 0; i < vocab; ++i) {
+        float v = logits[i];
+        if (v > peak_f) {
+            peak_f = v;
+            best = i;
+        }
+        if (v < min_logit) min_logit = v;
+    }
+    if (!std::isfinite(peak_f)) throw std::runtime_error("non-finite peak logit");
     if (p.temperature <= 1e-6f) {
         if (lp) {
             double sum = 0;
-            for (int i = 0; i < vocab; ++i) sum += std::exp(double(logits[i]) - peak);
+            for (int i = 0; i < vocab; ++i) sum += std::exp(double(logits[i]) - double(peak_f));
             *lp = float(-std::log(sum));
         }
         return best;
     }
+
+    const float inv_temp = 1.0f / p.temperature;
+    const bool use_topk = (p.top_k > 0 && p.top_k < vocab);
+    const bool use_topp = (p.top_p < 1.0f);
+
     // Pure temperature path (top_k <= 0 && top_p >= 1): match GPU sample_logits_kernel float32 256-chunk scan bit-for-bit!
-    if ((p.top_k <= 0 || p.top_k >= vocab) && p.top_p >= 1.0f) {
-        const float peak_f = logits[best];
-        const float inv_temp = 1.0f / p.temperature;
+    if (!use_topk && !use_topp) {
         const int chunk = (vocab + 255) / 256;
         float chunk_sums[256];
         float total = 0.0f;
@@ -99,40 +154,149 @@ int32_t sample_logits_exact(const float* logits, int vocab, const SamplingParams
         if (lp) *lp = (logits[chosen] - peak_f) * inv_temp - std::log(total);
         return chosen;
     }
-    std::vector<int32_t> ids(vocab);
-    std::iota(ids.begin(), ids.end(), 0);
-    const auto higher = [&](int a, int b) {
-        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
-    };
-    if (p.top_k > 0 && p.top_k < vocab) {
-        std::partial_sort(ids.begin(), ids.begin() + p.top_k, ids.end(), higher);
-        ids.resize(p.top_k);
-    } else if (p.top_p < 1) {
-        std::sort(ids.begin(), ids.end(), higher);
+
+    // Filtered path (top_k / top_p): mirror GPU shaders/sampling.metal:sample_logits_kernel bit-for-bit,
+    // including the ordered-uint32 threshold search, <=512 sorted descending path, and >512 256-chunk ascending fallback!
+    const uint32_t lo = float_to_ordered(min_logit);
+    const uint32_t hi = float_to_ordered(peak_f);
+
+    float tau_k = min_logit;
+    if (use_topk) {
+        uint32_t klo = lo, khi = hi;
+        for (int iter = 0; iter < 32; ++iter) {
+            uint32_t mid = klo + ((khi - klo) >> 1);
+            float thr = ordered_to_float(mid);
+            int cnt = 0;
+            for (int i = 0; i < vocab; ++i) {
+                if (logits[i] > thr) ++cnt;
+            }
+            if (cnt >= p.top_k) {
+                klo = mid + 1u;
+            } else {
+                khi = mid;
+            }
+        }
+        if (klo > hi) klo = hi;
+        tau_k = ordered_to_float(klo);
     }
-    std::vector<double> mass;
-    mass.reserve(ids.size());
-    double sum = 0;
-    for (int id : ids) {
-        mass.push_back(std::exp((double(logits[id]) - peak) / p.temperature));
-        sum += mass.back();
+
+    std::vector<float> weights(vocab);
+    for (int i = 0; i < vocab; ++i) {
+        weights[i] = std::exp((logits[i] - peak_f) * inv_temp);
     }
-    if (p.top_p < 1) {
-        double kept = 0;
-        size_t n = 0;
-        do { kept += mass[n++]; } while (n < ids.size() && kept < p.top_p * sum);
-        ids.resize(n);
-        sum = kept;
+
+    int gt_count = 0;
+    float total_mass = reduce_256_mass_f32(
+        logits, weights.data(), vocab,
+        [&](float v) { return !use_topk || v > tau_k; },
+        &gt_count);
+    const int eq_needed = use_topk ? std::max(0, p.top_k - gt_count) : 0;
+    if (use_topk && eq_needed > 0) {
+        total_mass += float(eq_needed) * std::exp((tau_k - peak_f) * inv_temp);
     }
-    const double draw = philox_uniform(p.seed, step, 0) * sum;
-    double cumulative = 0;
-    size_t i = 0;
-    for (; i + 1 < ids.size(); ++i) {
-        cumulative += mass[i];
-        if (draw < cumulative) break;
+
+    float tau = tau_k;
+    if (use_topp) {
+        const float target_mass = p.top_p * total_mass;
+        uint32_t plo = float_to_ordered(tau_k);
+        uint32_t phi = hi;
+        for (int iter = 0; iter < 32; ++iter) {
+            uint32_t mid = plo + ((phi - plo) >> 1);
+            float thr = ordered_to_float(mid);
+            float msum = reduce_256_mass_f32(
+                logits, weights.data(), vocab,
+                [&](float v) { return v > thr; });
+            if (msum >= target_mass) {
+                plo = mid + 1u;
+            } else {
+                phi = mid;
+            }
+        }
+        if (plo > hi) plo = hi;
+        tau = ordered_to_float(plo);
     }
-    if (lp) *lp = float((double(logits[ids[i]]) - peak) / p.temperature - std::log(sum));
-    return ids[i];
+
+    // Collect surviving candidates {v >= tau}; mirror GPU <=512 sorted vs >512 chunked ascending scan
+    std::vector<int32_t> cand_idx;
+    cand_idx.reserve(513);
+    for (int i = 0; i < vocab; ++i) {
+        if (logits[i] >= tau) {
+            cand_idx.push_back(i);
+            if (cand_idx.size() > 512) break;
+        }
+    }
+
+    if (!cand_idx.empty() && cand_idx.size() <= 512) {
+        std::sort(cand_idx.begin(), cand_idx.end(), [&](int32_t a, int32_t b) {
+            return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+        });
+        size_t limit = cand_idx.size();
+        if (use_topk && size_t(p.top_k) < limit) limit = size_t(p.top_k);
+        float kept_sum = 0.0f;
+        size_t kept_n = 0;
+        if (use_topp) {
+            const float target = p.top_p * total_mass;
+            do {
+                kept_sum += weights[cand_idx[kept_n]];
+                ++kept_n;
+            } while (kept_n < limit && kept_sum < target);
+        } else {
+            for (size_t i = 0; i < limit; ++i) {
+                kept_sum += weights[cand_idx[i]];
+            }
+            kept_n = limit;
+        }
+        const float draw = philox_uniform(p.seed, step, 0) * kept_sum;
+        float cum = 0.0f;
+        size_t chosen = kept_n - 1;
+        for (size_t i = 0; i + 1 < kept_n; ++i) {
+            cum += weights[cand_idx[i]];
+            if (draw < cum) {
+                chosen = i;
+                break;
+            }
+        }
+        const int tok_id = cand_idx[chosen];
+        if (lp) *lp = (logits[tok_id] - peak_f) * inv_temp - std::log(kept_sum);
+        return tok_id;
+    }
+
+    // Fallback when >512 tokens survive threshold (matches shaders/sampling.metal lines 391-429 bit-for-bit)
+    const int chunk = (vocab + 255) / 256;
+    float chunk_sums[256];
+    float total = 0.0f;
+    for (int t = 0; t < 256; ++t) {
+        int s0 = t * chunk;
+        int e0 = std::min(vocab, s0 + chunk);
+        float csum = 0.0f;
+        for (int i = s0; i < e0; ++i) {
+            if (logits[i] >= tau) csum += weights[i];
+        }
+        chunk_sums[t] = csum;
+        total += csum;
+    }
+    const float draw = philox_uniform(p.seed, step, 0) * total;
+    float cum = 0.0f;
+    int target_t = 255;
+    for (int t = 0; t < 256; ++t) {
+        if (draw < cum + chunk_sums[t] || t == 255) {
+            target_t = t;
+            break;
+        }
+        cum += chunk_sums[t];
+    }
+    const int s0 = target_t * chunk;
+    const int e0 = std::min(vocab, s0 + chunk);
+    int chosen = best;
+    for (int i = s0; i < e0; ++i) {
+        if (logits[i] >= tau) {
+            chosen = i;
+            cum += weights[i];
+            if (draw < cum) break;
+        }
+    }
+    if (lp) *lp = (logits[chosen] - peak_f) * inv_temp - std::log(total);
+    return chosen;
 }
 
 std::vector<int32_t> SuffixDrafter::propose(const std::vector<int32_t>& h, int max_draft,

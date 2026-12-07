@@ -58,7 +58,7 @@
         "--loop-guard"
       ],
       "measured": {
-        "total_footprint_gib": 7.48,
+        "total_footprint_gib": 6.97,
         "ctx_32k_prefill_tps": 2561,
         "ctx_32k_decode_tps": 116.5,
         "ctx_128k_prefill_tps": 882,
@@ -96,7 +96,7 @@
         "c1_decode_tps": 70.0,
         "c4_decode_tps": 260.6,
         "c32_decode_tps": 1276.1,
-        "pytorch_logit_cosine": 0.99987
+        "pytorch_logit_cosine": 0.99997
       }
     }
   }

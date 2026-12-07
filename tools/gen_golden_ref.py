@@ -112,7 +112,8 @@ def main():
                 hooks.append(lyr.register_forward_hook(make_hook(li)))
 
             with torch.inference_mode():
-                out = model(input_ids=inp, use_cache=True)
+                pos0 = torch.arange(len(ids_list), dtype=torch.long).unsqueeze(0)
+                out = model(input_ids=inp, position_ids=pos0, use_cache=True)
                 logits0 = out.logits[0, -1].float()
                 topv, topi = torch.topk(logits0, 16)
                 past = out.past_key_values
@@ -129,9 +130,15 @@ def main():
                 gen = [next_tok]
                 cur = torch.tensor([[next_tok]], dtype=torch.long)
                 step1_top = None
+                late_top = None
+                last_lg = logits0
+                last_step = 0
                 for step in range(1, n_gen):
-                    o2 = model(input_ids=cur, past_key_values=past, use_cache=True)
+                    pos = torch.tensor([[len(ids_list) + step - 1]], dtype=torch.long)
+                    o2 = model(input_ids=cur, past_key_values=past, position_ids=pos, use_cache=True)
                     lg = o2.logits[0, -1].float()
+                    last_lg = lg
+                    last_step = step
                     if step == 1:
                         tv1, ti1 = torch.topk(lg, 16)
                         step1_top = {"ids": ti1.tolist(), "vals": [float(x) for x in tv1.tolist()]}
@@ -143,6 +150,11 @@ def main():
                     if nt == tok.eos_token_id:
                         break
                     cur = torch.tensor([[nt]], dtype=torch.long)
+                if last_step > 1:
+                    tvl, til = torch.topk(last_lg, 16)
+                    late_top = {"step": last_step, "ids": til.tolist(), "vals": [float(x) for x in tvl.tolist()]}
+                    if name == "math_think":
+                        np.save(os.path.join(OUT_DIR, f"logits{last_step}_{tag}_{name}.npy"), last_lg.numpy())
 
             gen_text = tok.decode(gen, skip_special_tokens=False)
             print(f"[{tag}] {name}: top0={topi[0].item()} ({topv[0].item():.3f}) | gen({len(gen)}): {gen_text[:120]!r}")
@@ -152,6 +164,7 @@ def main():
                 "step0_top16_ids": topi.tolist(),
                 "step0_top16_vals": [float(x) for x in topv.tolist()],
                 "step1_top16": step1_top,
+                "late_top16": late_top,
                 "greedy_ids": gen,
                 "greedy_text": gen_text,
                 "layer_snaps": {str(k): v for k, v in layer_snaps.items()},

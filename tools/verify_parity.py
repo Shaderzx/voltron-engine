@@ -151,7 +151,7 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
         full = golden_dir / f"logits{step}_{mode}_{name}.npy"
         if full.is_file():
             compare_full(f"step {step} full logits", logits, np.load(full, allow_pickle=False), args, results)
-        elif name == "math_nothink":
+        elif (name == "math_nothink" and step in (0, 1)) or (name == "math_think" and step > 1):
             raise FileNotFoundError(f"missing expected full-logit reference: {full}")
 
     compare_step(0, read_logits(output, dump), reference["step0_top16_ids"], reference["step0_top16_vals"])
@@ -171,6 +171,17 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
             results.equal_ids("step 1 input IDs", step1_dump["prompt_ids"], [*ids, first])
             step1 = read_logits(step1_output, step1_dump)
         compare_step(1, step1, top["ids"], top["vals"])
+    if reference.get("late_top16"):
+        late = reference["late_top16"]
+        late_step = int(late["step"])
+        late_prefix = [*ids, *generated[:late_step]]
+        late_output = directory / f"step{late_step}" / "dump.json"
+        if not args.compare_only:
+            late_output.parent.mkdir(parents=True, exist_ok=True)
+            dump_logits(args, late_prefix, 0, late_output, mode)
+        late_dump = read_json(late_output)
+        results.equal_ids(f"step {late_step} input IDs", late_dump["prompt_ids"], late_prefix)
+        compare_step(late_step, read_logits(late_output, late_dump), late["ids"], late["vals"])
 
 
 def main():
