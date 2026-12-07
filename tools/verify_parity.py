@@ -143,18 +143,48 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
         dump_logits(args, ids, len(generated), output, mode)
     dump = read_json(output)
     results.equal_ids("prompt IDs", dump["prompt_ids"], ids)
-    results.equal_ids("greedy IDs", dump["greedy_ids"], generated)
+
+    # Check exact greedy IDs; only an exact 0.0-margin PyTorch BF16 tie recorded in greedy_ties
+    # is accepted at the first divergence step, and we still verify full teacher-forced logits
+    # at both the tie step and the late step.
+    actual_gen = dump["greedy_ids"]
+    ties = reference.get("greedy_ties") or {}
+    tie_step_verified = None
+    if actual_gen == generated:
+        results.equal_ids("greedy IDs", actual_gen, generated)
+    else:
+        first_diff = next(
+            (i for i, (got, want) in enumerate(zip(actual_gen, generated)) if got != want),
+            min(len(actual_gen), len(generated)),
+        )
+        tied_ids = ties.get(str(first_diff))
+        if (first_diff < len(actual_gen) and first_diff < len(generated)
+                and tied_ids and actual_gen[first_diff] in tied_ids and generated[first_diff] in tied_ids):
+            tie_step_verified = first_diff
+            results.check(
+                "greedy IDs", True,
+                f"exact prefix {first_diff}/{len(generated)}; token {first_diff} is an exact 0.0-margin "
+                f"PyTorch BF16 tie {tied_ids} (got {actual_gen[first_diff]}, PyTorch picked {generated[first_diff]})",
+            )
+        else:
+            results.equal_ids("greedy IDs", actual_gen, generated)
+
     compare_layers(dump, reference, mode, args, results)
 
-    def compare_step(step, logits, top_ids, top_values):
-        compare_top(f"step {step} top logits", logits, top_ids, top_values, args, results)
+    def compare_step(step, logits, top_ids, top_values, require_full=False):
+        if top_ids is not None and top_values is not None:
+            compare_top(f"step {step} top logits", logits, top_ids, top_values, args, results)
         full = golden_dir / f"logits{step}_{mode}_{name}.npy"
         if full.is_file():
             compare_full(f"step {step} full logits", logits, np.load(full, allow_pickle=False), args, results)
-        elif (name == "math_nothink" and step in (0, 1)) or (name == "math_think" and step > 1):
+        elif require_full:
             raise FileNotFoundError(f"missing expected full-logit reference: {full}")
 
-    compare_step(0, read_logits(output, dump), reference["step0_top16_ids"], reference["step0_top16_vals"])
+    compare_step(
+        0, read_logits(output, dump),
+        reference["step0_top16_ids"], reference["step0_top16_vals"],
+        require_full=(name in ("math_nothink", "math_think")),
+    )
     if reference.get("step1_top16"):
         top = reference["step1_top16"]
         first = generated[0]
@@ -170,9 +200,24 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
             step1_dump = read_json(step1_output)
             results.equal_ids("step 1 input IDs", step1_dump["prompt_ids"], [*ids, first])
             step1 = read_logits(step1_output, step1_dump)
-        compare_step(1, step1, top["ids"], top["vals"])
-    if reference.get("late_top16"):
-        late = reference["late_top16"]
+        compare_step(1, step1, top["ids"], top["vals"], require_full=(name in ("math_nothink", "math_think")))
+
+    if tie_step_verified is not None:
+        tie_prefix = [*ids, *generated[:tie_step_verified]]
+        tie_output = directory / f"step{tie_step_verified}" / "dump.json"
+        if not args.compare_only:
+            tie_output.parent.mkdir(parents=True, exist_ok=True)
+            dump_logits(args, tie_prefix, 0, tie_output, mode)
+        tie_dump = read_json(tie_output)
+        results.equal_ids(f"step {tie_step_verified} tie input IDs", tie_dump["prompt_ids"], tie_prefix)
+        compare_step(tie_step_verified, read_logits(tie_output, tie_dump), None, None, require_full=True)
+
+    # Require late teacher-forced logit verification for every multi-step run (len(generated) > 2) and math_think!
+    late = reference.get("late_top16")
+    if late is None:
+        if len(generated) > 2 or name == "math_think":
+            raise ValueError(f"{mode}/{name}: missing required late_top16 golden reference")
+    else:
         late_step = int(late["step"])
         late_prefix = [*ids, *generated[:late_step]]
         late_output = directory / f"step{late_step}" / "dump.json"
@@ -181,7 +226,8 @@ def compare_run(args, golden_dir, work, mode, name, reference, results):
             dump_logits(args, late_prefix, 0, late_output, mode)
         late_dump = read_json(late_output)
         results.equal_ids(f"step {late_step} input IDs", late_dump["prompt_ids"], late_prefix)
-        compare_step(late_step, read_logits(late_output, late_dump), late["ids"], late["vals"])
+        compare_step(late_step, read_logits(late_output, late_dump), late["ids"], late["vals"],
+                     require_full=(name == "math_think"))
 
 
 def main():

@@ -1170,32 +1170,38 @@ StepMetaLayout upload_batch_meta(
         }
     }
 
-    // Deduplicate history IDs if any sequence requests repetition_penalty != 1.0f
+    // Deduplicate history IDs if any sampled row requests repetition_penalty != 1.0f
+    const int S = sample_params ? static_cast<int>(sample_params->size()) : 0;
     out_has_rep_penalty = false;
     out_max_rep_hist = 0;
     std::vector<RepPenaltySpan> rep_spans;
     std::vector<int32_t> rep_hist_packed;
     if (sample_params) {
-        rep_spans.resize(B);
-        for (int b = 0; b < B; ++b) {
-            float rp = (*sample_params)[b].repetition_penalty;
-            rep_spans[b].hist_offset = static_cast<int32_t>(rep_hist_packed.size());
-            rep_spans[b].penalty = rp;
-            rep_spans[b].pad = 0;
+        rep_spans.resize(S);
+        for (int s = 0; s < S; ++s) {
+            float rp = (*sample_params)[s].repetition_penalty;
+            rep_spans[s].hist_offset = static_cast<int32_t>(rep_hist_packed.size());
+            rep_spans[s].penalty = rp;
+            rep_spans[s].pad = 0;
             if (rp != 1.0f) {
                 out_has_rep_penalty = true;
+                const int tok_idx = (s < L) ? batch.logit_indices[s] : spans[s].tok_start;
+                const int seq_idx = (S == B && L == 0) ? s : batch.token_seq_idx[tok_idx];
                 std::unordered_set<int32_t> seen;
-                const auto& hist = batch.seqs[b]->token_history;
-                seen.reserve(hist.size() + 1);
+                const auto& hist = batch.seqs[seq_idx]->token_history;
+                const int tok_start = spans[seq_idx].tok_start;
+                seen.reserve(hist.size() + size_t(tok_idx - tok_start + 1));
                 for (int32_t id : hist) {
                     if (seen.insert(id).second) rep_hist_packed.push_back(id);
                 }
-                // Include current input token in repetition history (matches scheduler.cpp history!)
-                int cur_tok = batch.token_ids[spans[b].tok_start];
-                if (seen.insert(cur_tok).second) rep_hist_packed.push_back(cur_tok);
+                // Include cumulative input tokens up through tok_idx (matches plain decode & speculative prefix history!)
+                for (int t = tok_start; t <= tok_idx; ++t) {
+                    int32_t cur_tok = batch.token_ids[t];
+                    if (seen.insert(cur_tok).second) rep_hist_packed.push_back(cur_tok);
+                }
             }
-            rep_spans[b].hist_count = static_cast<int32_t>(rep_hist_packed.size()) - rep_spans[b].hist_offset;
-            out_max_rep_hist = std::max(out_max_rep_hist, rep_spans[b].hist_count);
+            rep_spans[s].hist_count = static_cast<int32_t>(rep_hist_packed.size()) - rep_spans[s].hist_offset;
+            out_max_rep_hist = std::max(out_max_rep_hist, rep_spans[s].hist_count);
         }
     }
 
@@ -1208,9 +1214,9 @@ StepMetaLayout upload_batch_meta(
     lay.tok_seq_off = off;       off = align_up(off + std::max(1, T) * sizeof(int32_t));
     lay.logit_idx_off = off;     off = align_up(off + std::max(1, L) * sizeof(int32_t));
     lay.spans_off = off;         off = align_up(off + std::max(1, B) * sizeof(SeqSpan));
-    lay.sample_params_off = off; off = align_up(off + std::max(1, B) * sizeof(GpuSampleParam));
-    lay.sample_out_off = off;    off = align_up(off + std::max(1, B) * sizeof(GpuSampleOut));
-    lay.rep_spans_off = off;     off = align_up(off + std::max(1, B) * sizeof(RepPenaltySpan));
+    lay.sample_params_off = off; off = align_up(off + std::max(1, S) * sizeof(GpuSampleParam));
+    lay.sample_out_off = off;    off = align_up(off + std::max(1, S) * sizeof(GpuSampleOut));
+    lay.rep_spans_off = off;     off = align_up(off + std::max(1, S) * sizeof(RepPenaltySpan));
     lay.rep_hist_off = off;      off = align_up(off + std::max<size_t>(1, rep_hist_packed.size()) * sizeof(int32_t));
     lay.total_bytes = off;
 
@@ -1233,17 +1239,17 @@ StepMetaLayout upload_batch_meta(
     }
     if (sample_params && step_counters) {
         auto* gp = reinterpret_cast<GpuSampleParam*>(base + lay.sample_params_off);
-        for (int b = 0; b < B; ++b) {
-            const auto& sp = (*sample_params)[b];
-            gp[b].temperature     = sp.temperature;
-            gp[b].top_p           = sp.top_p;
-            gp[b].top_k           = sp.top_k;
-            gp[b].step            = (*step_counters)[b];
-            gp[b].seed            = sp.seed;
-            gp[b].return_logprobs = sp.return_logprobs ? 1 : 0;
-            gp[b].pad             = 0;
+        for (int s = 0; s < S; ++s) {
+            const auto& sp = (*sample_params)[s];
+            gp[s].temperature     = sp.temperature;
+            gp[s].top_p           = sp.top_p;
+            gp[s].top_k           = sp.top_k;
+            gp[s].step            = (*step_counters)[s];
+            gp[s].seed            = sp.seed;
+            gp[s].return_logprobs = sp.return_logprobs ? 1 : 0;
+            gp[s].pad             = 0;
         }
-        std::memcpy(base + lay.rep_spans_off, rep_spans.data(), size_t(B) * sizeof(RepPenaltySpan));
+        std::memcpy(base + lay.rep_spans_off, rep_spans.data(), size_t(S) * sizeof(RepPenaltySpan));
         if (!rep_hist_packed.empty()) {
             std::memcpy(base + lay.rep_hist_off, rep_hist_packed.data(), rep_hist_packed.size() * sizeof(int32_t));
         }
@@ -1256,17 +1262,29 @@ StepMetaLayout upload_batch_meta(
 // Helper: run full 24-layer + 6-Ngram + final norm + LM head (+ optional GPU sampling)
 // When dump == nullptr, executes in ONE SINGLE MTLCommandBuffer with ZERO mid-pass syncs!
 bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump,
-                                   bool record_spec_trace) {
+                                   bool record_spec_trace,
+                                   const std::vector<SamplingParams>* sample_params,
+                                   const std::vector<uint32_t>* step_counters,
+                                   std::vector<SampleResult>* out_samples) {
     @autoreleasepool {
         const auto& cfg = weights_.config;
         const int T = static_cast<int>(batch.token_ids.size());
         const int B = static_cast<int>(batch.seqs.size());
         const int num_logits = static_cast<int>(batch.logit_indices.size());
         if (T <= 0 || B <= 0 || T > max_tokens_) return false;
+        const bool gpu_sample = (sample_params && step_counters && out_samples);
+        if (gpu_sample && (num_logits <= 0 ||
+                           static_cast<int>(sample_params->size()) != num_logits ||
+                           static_cast<int>(step_counters->size()) != num_logits)) {
+            return false;
+        }
 
         bool has_rep = false;
         int max_rep = 0;
-        StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_, nullptr, nullptr, has_rep, max_rep);
+        StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_,
+                                                gpu_sample ? sample_params : nullptr,
+                                                gpu_sample ? step_counters : nullptr,
+                                                has_rep, max_rep);
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
         id<MTLBuffer> wbuf  = mtl_buf(weight_buf_);
@@ -1902,6 +1920,53 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
 
             encode_linear((__bridge void*)enc, w_lm_head_,
                           norm_buf_, 0, logits_buf_, 0, num_logits, cfg.vocab_size, H, true);
+            barrier();
+
+            if (gpu_sample) {
+                const int vocab = cfg.vocab_size;
+                if (has_rep && max_rep > 0) {
+                    [enc setComputePipelineState:as_pso(psos_.apply_rep_penalty_fp32)];
+                    [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.rep_hist_off atIndex:1];
+                    [enc setBuffer:mbuf offset:meta.rep_spans_off atIndex:2];
+                    [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((max_rep + 255) / 256, num_logits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+                }
+
+                bool all_fast_greedy = true;
+                for (int s = 0; s < num_logits; ++s) {
+                    if ((*sample_params)[s].temperature > 1e-6f || (*sample_params)[s].return_logprobs) {
+                        all_fast_greedy = false;
+                        break;
+                    }
+                }
+
+                if (all_fast_greedy) {
+                    [enc setComputePipelineState:as_pso(psos_.sample_argmax_pass1)];
+                    [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(argmax_tmp_buf_) offset:0 atIndex:1];
+                    [enc setBytes:&vocab length:sizeof(vocab) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(64, num_logits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    barrier();
+
+                    [enc setComputePipelineState:as_pso(psos_.sample_argmax_pass2)];
+                    [enc setBuffer:mtl_buf(argmax_tmp_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.sample_out_off atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_logits, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:as_pso(psos_.sample_logits_kernel)];
+                    [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mbuf offset:meta.sample_params_off atIndex:1];
+                    [enc setBuffer:mbuf offset:meta.sample_out_off atIndex:2];
+                    [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_logits, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
         }
 
         [enc endEncoding];
@@ -1921,7 +1986,16 @@ bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& 
             last_gpu_ms_ = (gpu_end - gpu_start) * 1000.0;
         }
 
-        if (num_logits > 0) {
+        if (gpu_sample) {
+            const auto* res = reinterpret_cast<const GpuSampleOut*>(
+                static_cast<const uint8_t*>(meta_buf_.cpu_ptr) + meta.sample_out_off);
+            out_samples->resize(num_logits);
+            for (int s = 0; s < num_logits; ++s) {
+                (*out_samples)[s].token_id = res[s].token_id;
+                (*out_samples)[s].logprob  = res[s].logprob;
+            }
+            out_logits.clear();
+        } else if (num_logits > 0) {
             const size_t total_f = size_t(num_logits) * size_t(cfg.vocab_size);
             out_logits.resize(total_f);
             std::memcpy(out_logits.data(), logits_buf_.cpu_ptr, total_f * sizeof(float));
@@ -2507,6 +2581,67 @@ bool VoltronEngine::verify_tokens_logits(
     batch.is_pure_decode = false;
 
     return forward_logits(batch, out_logits, nullptr, /*record_spec_trace=*/true);
+}
+
+bool VoltronEngine::verify_tokens_sample(
+    SeqState& seq,
+    const std::vector<int32_t>& tokens,
+    int start_pos,
+    const SamplingParams& params,
+    uint32_t base_step,
+    std::vector<SampleResult>& out_samples)
+{
+    const auto& cfg = weights_.config;
+    const int k = static_cast<int>(tokens.size());
+    if (k <= 0 || k > spec_trace_cap_ || seq.slot_id < 0) return false;
+
+    // Back up ONLY the k SWA ring slots (start_pos + j) % W that this verify pass will overwrite (~1 us!)
+    const int num_swa = cfg.num_sliding_attn_layers();
+    const int n_kvh = cfg.num_key_value_heads;
+    const int W = cfg.sliding_window;
+    const int D = cfg.head_dim;
+    const auto* swa_k = static_cast<const uint16_t*>(kv_.swa_k_pool.cpu_ptr);
+    const auto* swa_v = static_cast<const uint16_t*>(kv_.swa_v_pool.cpu_ptr);
+    for (int j = 0; j < k; ++j) {
+        const int ring_pos = (start_pos + j) % W;
+        for (int ls = 0; ls < num_swa; ++ls) {
+            for (int kvh = 0; kvh < n_kvh; ++kvh) {
+                const size_t src_off = ((((size_t(seq.slot_id) * size_t(num_swa) + size_t(ls))
+                                         * size_t(n_kvh) + size_t(kvh))
+                                         * size_t(W) + size_t(ring_pos))
+                                         * size_t(D));
+                const size_t dst_off = (((size_t(j) * size_t(num_swa) + size_t(ls))
+                                         * size_t(n_kvh) + size_t(kvh))
+                                         * size_t(D));
+                std::memcpy(spec_swa_k_backup_.data() + dst_off, swa_k + src_off, size_t(D) * sizeof(uint16_t));
+                std::memcpy(spec_swa_v_backup_.data() + dst_off, swa_v + src_off, size_t(D) * sizeof(uint16_t));
+            }
+        }
+    }
+    spec_backup_slot_ = seq.slot_id;
+    spec_backup_start_pos_ = start_pos;
+    spec_backup_k_ = k;
+
+    BatchInput batch;
+    batch.token_ids = tokens;
+    batch.positions.resize(k);
+    batch.seq_slots.assign(k, seq.slot_id);
+    batch.token_seq_idx.assign(k, 0);
+    batch.logit_indices.resize(k);
+    std::vector<SamplingParams> row_params(k, params);
+    std::vector<uint32_t> row_steps(k);
+    for (int i = 0; i < k; ++i) {
+        batch.positions[i] = start_pos + i;
+        batch.logit_indices[i] = i;
+        row_steps[i] = base_step + static_cast<uint32_t>(i);
+    }
+    batch.seqs = {&seq};
+    batch.seq_lens_after = {start_pos + k};
+    batch.is_pure_decode = false;
+
+    std::vector<float> unused_logits;
+    return forward_logits(batch, unused_logits, nullptr, /*record_spec_trace=*/true,
+                          &row_params, &row_steps, &out_samples);
 }
 
 bool VoltronEngine::rollback_speculative(SeqState& seq, int start_pos, int consumed, int total_k) {

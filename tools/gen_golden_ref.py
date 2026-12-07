@@ -119,8 +119,8 @@ def main():
                 past = out.past_key_values
                 next_tok = int(topi[0].item())
 
-                # Save full logits of step 0 for math_nothink
-                if name == "math_nothink":
+                # Save full logits of step 0 for math_nothink and math_think
+                if name in ("math_nothink", "math_think"):
                     np.save(os.path.join(OUT_DIR, f"logits0_{tag}_{name}.npy"), logits0.numpy())
 
                 # Remove layer hooks for decode loop
@@ -131,6 +131,11 @@ def main():
                 cur = torch.tensor([[next_tok]], dtype=torch.long)
                 step1_top = None
                 late_top = None
+                greedy_ties = {}
+                max0 = logits0.max()
+                tied0 = torch.nonzero(logits0 == max0, as_tuple=False).view(-1).tolist()
+                if len(tied0) > 1:
+                    greedy_ties["0"] = tied0
                 last_lg = logits0
                 last_step = 0
                 for step in range(1, n_gen):
@@ -139,10 +144,15 @@ def main():
                     lg = o2.logits[0, -1].float()
                     last_lg = lg
                     last_step = step
+                    max_s = lg.max()
+                    tied_s = torch.nonzero(lg == max_s, as_tuple=False).view(-1).tolist()
+                    if len(tied_s) > 1:
+                        greedy_ties[str(step)] = tied_s
+                        np.save(os.path.join(OUT_DIR, f"logits{step}_{tag}_{name}.npy"), lg.numpy())
                     if step == 1:
                         tv1, ti1 = torch.topk(lg, 16)
                         step1_top = {"ids": ti1.tolist(), "vals": [float(x) for x in tv1.tolist()]}
-                        if name == "math_nothink":
+                        if name in ("math_nothink", "math_think"):
                             np.save(os.path.join(OUT_DIR, f"logits1_{tag}_{name}.npy"), lg.numpy())
                     past = o2.past_key_values
                     nt = int(torch.argmax(lg).item())
@@ -165,6 +175,7 @@ def main():
                 "step0_top16_vals": [float(x) for x in topv.tolist()],
                 "step1_top16": step1_top,
                 "late_top16": late_top,
+                "greedy_ties": greedy_ties,
                 "greedy_ids": gen,
                 "greedy_text": gen_text,
                 "layer_snaps": {str(k): v for k, v in layer_snaps.items()},

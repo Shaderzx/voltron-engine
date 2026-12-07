@@ -52,8 +52,13 @@ public:
     KVCacheManager& kv() { return kv_; }
 
     // General forward pass returning logits [logit_indices.size(), vocab_size] in float32 (CPU readable)
+    // When sample_params/step_counters/out_samples are provided, runs GPU sampling in the same command buffer
+    // (skipping the CPU logits readback) so speculative verification uses the exact same Metal sampling kernel.
     bool forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump = nullptr,
-                        bool record_spec_trace = false);
+                        bool record_spec_trace = false,
+                        const std::vector<SamplingParams>* sample_params = nullptr,
+                        const std::vector<uint32_t>* step_counters = nullptr,
+                        std::vector<SampleResult>* out_samples = nullptr);
 
     // Fast GPU-resident c1 / cN decode step: runs entire 24-layer + 6-Ngram forward + GPU sampling in ONE command buffer!
     // Returns 1 sampled token per sequence in batch.seqs
@@ -70,6 +75,17 @@ public:
         const std::vector<int32_t>& tokens,
         int start_pos,
         std::vector<float>& out_logits);
+
+    // Multi-token forward + GPU-side exact sampling for speculative verification (1 sequence, K+1 tokens in 1 CB!)
+    // Runs the exact same Metal apply_rep_penalty_fp32 + sample_logits_kernel/argmax path as decode_step_sample,
+    // guaranteeing bit-for-bit identical sampling across greedy, temperature, top_k, top_p, and repetition_penalty.
+    bool verify_tokens_sample(
+        SeqState& seq,
+        const std::vector<int32_t>& tokens,
+        int start_pos,
+        const SamplingParams& params,
+        uint32_t base_step,
+        std::vector<SampleResult>& out_samples);
 
     // O(1) exact hybrid-state rollback after partial speculative draft acceptance (1 <= consumed < total_k).
     // Restores full KV pages, short-conv shift windows, N-gram dilated-conv windows, SWA ring slots, and N-gram token history!

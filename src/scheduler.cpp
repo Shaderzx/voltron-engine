@@ -286,26 +286,21 @@ void ContinuousScheduler::loop() {
                 if (!draft.empty()) {
                     auto inputs = a.pending_decode_token;
                     inputs.insert(inputs.end(), draft.begin(), draft.end());
-                    std::vector<float> logits;
+                    std::vector<SampleResult> samples;
                     if (!kv.ensure_pages(a.state, start+int(inputs.size())) ||
-                        !engine_.verify_tokens_logits(a.state, inputs, start, logits) ||
-                        logits.size() != inputs.size()*engine_.config().vocab_size)
+                        !engine_.verify_tokens_sample(a.state, inputs, start, r.params, a.generated_count, samples) ||
+                        samples.size() != inputs.size())
                         throw std::runtime_error("speculative verification failed");
                     record_input(a.state, start, inputs.data(), int(inputs.size()));
-                    std::vector<int32_t> verify_hist;
-                    if (r.params.repetition_penalty != 1.0f) {
-                        verify_hist.assign(a.state.token_history.begin(), a.state.token_history.begin() + start + 1);
-                    }
-                    auto result = verify_speculative_step(logits.data(), engine_.config().vocab_size,
-                                                          draft, r.params, verify_hist, a.generated_count);
                     r.stats.spec_drafted += int(draft.size());
                     int consumed = 0;
-                    for (size_t i = 0; i < result.accepted_tokens.size(); ++i) {
+                    for (size_t i = 0; i < samples.size(); ++i) {
                         ++consumed;
-                        int expected = result.accepted_tokens[i];
-                        emit(a, expected, result.accepted_logprobs[i],
+                        int expected = samples[i].token_id;
+                        emit(a, expected, samples[i].logprob,
                              i < draft.size() ? draft[i] : -1);
                         if (!a.req || a.pending_decode_token.front() != expected) break;
+                        if (i < draft.size() && expected != draft[i]) break;
                     }
                     if (a.req && size_t(consumed) < inputs.size()) {
                         // O(1) ~3.5 us GPU recurrent-state & SWA ring rollback!
