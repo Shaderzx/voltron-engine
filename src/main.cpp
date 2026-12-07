@@ -124,7 +124,7 @@ void run_prompt(const Args& a,ContinuousScheduler& scheduler,const Tokenizer& to
     std::cerr << stats.prompt_tokens << " prompt tokens, " << stats.completion_tokens
               << " generated, TTFT " << stats.ttft_ms << " ms\n";
 }
-void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& scheduler,const Tokenizer& tok) {
+void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& scheduler,const Tokenizer& tok,double startup_ms) {
     int length=a.number("--prompt-len",512);
     int gen=a.number("--gen-len",128);
     int reps=a.number("--reps",6);
@@ -151,12 +151,16 @@ void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& schedule
             for (auto& r : requests) scheduler.submit(r);
             int64_t total=0;
             double decode_ms=0;
+            double max_ttft_ms=0;
+            double min_ttft_ms=1e18;
             for (auto& r : requests) {
                 std::unique_lock lock(r->mu);
                 r->cv.wait(lock,[&]{return r->done;});
                 if (!r->error.empty()) throw std::runtime_error(r->error);
                 total+=r->stats.completion_tokens;
                 decode_ms=std::max(decode_ms,r->stats.decode_ms);
+                max_ttft_ms=std::max(max_ttft_ms,r->stats.ttft_ms);
+                min_ttft_ms=std::min(min_ttft_ms,r->stats.ttft_ms);
             }
             auto wall=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
             if (rep<0) continue;
@@ -164,8 +168,12 @@ void benchmark(const Args& a,VoltronEngine& engine,ContinuousScheduler& schedule
             row.set("batch",J::make_int(count)); row.set("rep",J::make_int(rep));
             row.set("prompt_len",J::make_int(length)); row.set("completion_tokens",J::make_int(total));
             row.set("wall_s",J::make_double(wall)); row.set("aggregate_tps",J::make_double(total/wall));
-            if (count==1 && decode_ms>0)
-                row.set("decode_tps",J::make_double(1000.*std::max<int64_t>(0,total-1)/decode_ms));
+            row.set("startup_ms",J::make_double(startup_ms));
+            row.set("ttft_ms",J::make_double(max_ttft_ms));
+            if (max_ttft_ms>0)
+                row.set("prefill_tps",J::make_double(1000.*double(int64_t(count)*length)/max_ttft_ms));
+            if (decode_ms>0)
+                row.set("decode_tps",J::make_double(1000.*std::max<int64_t>(0,total-count)/decode_ms));
             std::cout << row.dump() << '\n';
         }
     }
@@ -251,14 +259,16 @@ int main(int argc,char** argv) {
         Args args(argc,argv);
         auto opts=options(args,argv[0]);
         std::string err;
+        auto boot_t0=std::chrono::steady_clock::now();
         VoltronEngine engine;
         Tokenizer tok;
         if (command!="dump-logits" && !tok.load(opts.tokenizer_path,err)) throw std::runtime_error(err);
         if (!engine.init(opts,err)) throw std::runtime_error(err);
+        double startup_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-boot_t0).count();
         if (command=="dump-logits") { dump_logits(args,engine); return 0; }
         ContinuousScheduler scheduler(engine,tok); scheduler.start();
         if (command=="run") run_prompt(args,scheduler,tok);
-        else if (command=="bench") benchmark(args,engine,scheduler,tok);
+        else if (command=="bench") benchmark(args,engine,scheduler,tok,startup_ms);
         else {
             ServerConfig cfg;
             cfg.host=args.get("--host",cfg.host); cfg.port=args.number("--port",cfg.port);

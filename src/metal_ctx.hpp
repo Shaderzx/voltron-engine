@@ -37,8 +37,9 @@ public:
     void free_buffer(MetalBufferHandle& h);
     void commit_residency();
 
-    // Pipeline lookup (cached by function name)
+    // Pipeline lookup (cached by function name; backed by persistent MTLBinaryArchive)
     void* get_pipeline(const std::string& fn_name, std::string& err);
+    void save_pipeline_cache();
 
     // Internal Obj-C handles (for .mm files)
     void* raw_device() const { return device_; }
@@ -50,6 +51,9 @@ private:
     void* queue_ = nullptr;
     void* library_ = nullptr;
     void* residency_set_ = nullptr;
+    void* binary_archive_ = nullptr;
+    std::string archive_path_;
+    bool archive_dirty_ = false;
     std::unordered_map<std::string, void*> pipelines_;
 };
 

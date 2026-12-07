@@ -107,6 +107,100 @@ private:
     MetalBufferHandle rope_full_inv_freq_;
     MetalBufferHandle rope_swa_inv_freq_;
 
+    // Pre-resolved weight pointers & PSOs (zero per-token string/hash lookups!)
+    struct ResolvedLayer {
+        const TensorEntry* operator_norm = nullptr;
+        const TensorEntry* post_operator_norm = nullptr;
+        const TensorEntry* ffn_norm = nullptr;
+        const TensorEntry* post_ffn_norm = nullptr;
+        const TensorEntry* conv_in_proj = nullptr;
+        const TensorEntry* conv_weight = nullptr;
+        const TensorEntry* conv_out_proj = nullptr;
+        const TensorEntry* q_proj = nullptr;
+        const TensorEntry* k_proj = nullptr;
+        const TensorEntry* v_proj = nullptr;
+        const TensorEntry* o_proj = nullptr;
+        const TensorEntry* gate_proj = nullptr;
+        const TensorEntry* q_norm = nullptr;
+        const TensorEntry* k_norm = nullptr;
+        const TensorEntry* w1 = nullptr;
+        const TensorEntry* w2 = nullptr;
+        const TensorEntry* w3 = nullptr;
+    };
+    struct ResolvedNgram {
+        const TensorEntry* table = nullptr;
+        const TensorEntry* multipliers = nullptr;
+        const TensorEntry* vocab_sizes = nullptr;
+        const TensorEntry* head_offsets = nullptr;
+        const TensorEntry* key_proj = nullptr;
+        const TensorEntry* value_proj = nullptr;
+        const TensorEntry* norm_key = nullptr;
+        const TensorEntry* norm_query = nullptr;
+        const TensorEntry* domain_norm = nullptr;
+        const TensorEntry* domain_gate_w = nullptr;
+        const TensorEntry* domain_gate_b = nullptr;
+        const TensorEntry* conv_weight = nullptr;
+    };
+    struct ResolvedPSOs {
+        void* embed_lookup_bf16 = nullptr;
+        void* rms_norm_bf16 = nullptr;
+        void* rms_norm_residual_add_bf16 = nullptr;
+        void* gather_rms_norm_bf16 = nullptr;
+        void* swiglu_elem_bf16 = nullptr;
+        void* gemv_bf16_m1_bf16 = nullptr;
+        void* gemv_bf16_m1_fp32 = nullptr;
+        void* gemv_bf16_smallm_bf16 = nullptr;
+        void* gemv_bf16_smallm_fp32 = nullptr;
+        void* gemv_swiglu_bf16 = nullptr;
+        void* gemv_q8_g64_m1_bf16 = nullptr;
+        void* gemv_q8_g64_m1_fp32 = nullptr;
+        void* gemv_q8_g64_bf16 = nullptr;
+        void* gemv_q8_g64_fp32 = nullptr;
+        void* gemv_q4_m1_bf16 = nullptr;
+        void* gemv_q4_m1_fp32 = nullptr;
+        void* gemv_q4_bf16 = nullptr;
+        void* gemv_q4_fp32 = nullptr;
+        void* gemv_q6_g64_m1_bf16 = nullptr;
+        void* gemv_q6_g64_m1_fp32 = nullptr;
+        void* gemv_q6_g64_bf16 = nullptr;
+        void* gemv_q6_g64_fp32 = nullptr;
+        void* gemv_swiglu_q8_g64 = nullptr;
+        void* gemv_swiglu_q4 = nullptr;
+        void* gemv_swiglu_q6_g64 = nullptr;
+        void* gemm_m4_bf16_64x64_bf16 = nullptr;
+        void* gemm_m4_bf16_32x64_bf16 = nullptr;
+        void* gemm_m4_bf16_64x64_fp32 = nullptr;
+        void* gemm_m4_bf16_32x64_fp32 = nullptr;
+        void* gemm_m4_q8_g64_bf16 = nullptr;
+        void* gemm_m4_q8_g64_fp32 = nullptr;
+        void* gemm_m4_q4_bf16 = nullptr;
+        void* gemm_m4_q4_fp32 = nullptr;
+        void* gemm_m4_q6_g64_bf16 = nullptr;
+        void* gemm_m4_q6_g64_fp32 = nullptr;
+        void* qk_norm_rope_kv_store = nullptr;
+        void* swa_commit_ring_fp16 = nullptr;
+        void* attn_full_single = nullptr;
+        void* attn_full_splitk_pass1 = nullptr;
+        void* attn_full_splitk_reduce = nullptr;
+        void* attn_swa_decode = nullptr;
+        void* attn_swa_prefill = nullptr;
+        void* short_conv_fused_bf16 = nullptr;
+        void* ngram_hash_lookup = nullptr;
+        void* ngram_update_tok_hist = nullptr;
+        void* ngram_gate_scale_bf16 = nullptr;
+        void* ngram_dilated_conv_silu_add_bf16 = nullptr;
+        void* apply_rep_penalty_fp32 = nullptr;
+        void* sample_logits_kernel = nullptr;
+    };
+
+    const TensorEntry* w_embed_ = nullptr;
+    const TensorEntry* w_final_norm_ = nullptr;
+    const TensorEntry* w_lm_head_ = nullptr;
+    std::vector<ResolvedLayer> resolved_layers_;
+    std::vector<ResolvedNgram> resolved_ngrams_;
+    ResolvedPSOs psos_{};
+    MetalBufferHandle dump_row_buf_; // tiny shared staging row used ONLY when dump != nullptr
+
     // Quick layer -> ngram index (-1 if none)
     std::vector<int> layer_to_ngram_;
 
@@ -114,11 +208,12 @@ private:
 
     bool alloc_scratch(std::string& err);
     bool build_rope_tables(std::string& err);
-    void encode_linear(void* enc, const std::string& weight_name,
+    bool resolve_weights_and_psos(std::string& err);
+    void encode_linear(void* enc, const TensorEntry* w,
                        MetalBufferHandle& in_buf, size_t in_off,
                        MetalBufferHandle& out_buf, size_t out_off,
                        int M, int N, int K, bool out_fp32 = false);
-    void encode_swiglu_up_gate(void* enc, const std::string& w1_name, const std::string& w3_name,
+    void encode_swiglu_up_gate(void* enc, const TensorEntry* w1, const TensorEntry* w3,
                                MetalBufferHandle& in_buf, MetalBufferHandle& act_out_buf,
                                int M, int inter, int hidden);
 };
