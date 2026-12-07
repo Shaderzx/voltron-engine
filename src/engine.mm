@@ -1,0 +1,1800 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "engine.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <unordered_set>
+
+namespace voltron {
+
+namespace {
+
+// Must match structs in shaders/common.metal, attention.metal, short_conv.metal,
+// ngram_engram.metal, and sampling.metal byte-for-byte!
+struct SeqSpan {
+    int32_t tok_start;
+    int32_t tok_count;
+    int32_t start_pos;
+    int32_t slot_id;
+};
+
+struct AttnNormRopeParams {
+    int32_t T;
+    int32_t num_q_heads;
+    int32_t num_kv_heads;
+    int32_t head_dim;
+    float eps;
+    int32_t layer_dense_idx;
+    int32_t num_type_layers;
+    int32_t num_pages;
+    int32_t page_size;
+    int32_t max_pages_per_seq;
+    int32_t sliding_window;
+    int32_t store_mode;
+};
+
+struct AttnParams {
+    int32_t T;
+    int32_t B_seqs;
+    int32_t num_q_heads;
+    int32_t num_kv_heads;
+    int32_t head_dim;
+    float scale;
+    int32_t layer_dense_idx;
+    int32_t num_type_layers;
+    int32_t num_pages;
+    int32_t page_size;
+    int32_t max_pages_per_seq;
+    int32_t sliding_window;
+    int32_t num_splits;
+    int32_t is_fp8;
+};
+
+struct ShortConvParams {
+    int32_t hidden;
+    int32_t conv_idx;
+    int32_t num_conv_layers;
+    int32_t conv_L_cache;
+    int32_t B_seqs;
+};
+
+struct NgramHashParams {
+    int32_t T;
+    int32_t B_seqs;
+    int32_t ngram_idx;
+    int32_t num_ngram;
+    int32_t n_heads;
+    int32_t heads_per_ngram;
+    int32_t head_dim;
+    int32_t embed_dim;
+    int32_t eos_token_id;
+    int32_t pad_token_id;
+    int32_t is_int8_row;
+};
+
+struct NgramGateParams {
+    int32_t T;
+    int32_t hidden;
+    float eps;
+    int32_t pad_token_id;
+    int32_t use_domain_gate;
+};
+
+struct NgramConvParams {
+    int32_t hidden;
+    int32_t ngram_idx;
+    int32_t num_ngram;
+    int32_t conv_pad;
+    int32_t B_seqs;
+};
+
+struct GpuSampleParam {
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    uint32_t step;
+    uint64_t seed;
+    int32_t return_logprobs;
+    int32_t pad;
+};
+
+struct GpuSampleOut {
+    int32_t token_id;
+    float logprob;
+};
+
+struct RepPenaltySpan {
+    int32_t hist_offset;
+    int32_t hist_count;
+    float penalty;
+    int32_t pad;
+};
+
+constexpr int MAX_ATTN_SPLITS = 64;
+constexpr int SPLIT_STRIDE_F  = 132;
+constexpr size_t META_ALIGN   = 256;
+
+inline size_t align_up(size_t v, size_t a = META_ALIGN) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+inline id<MTLBuffer> mtl_buf(const MetalBufferHandle& h) {
+    return (__bridge id<MTLBuffer>)h.mtl_buffer;
+}
+
+inline float bf16_to_f32(uint16_t bits) {
+    uint32_t u = static_cast<uint32_t>(bits) << 16;
+    return std::bit_cast<float>(u);
+}
+
+// Capture [first 16 floats, L2 norm] of a BF16 row from a shared Metal buffer
+std::vector<float> capture_bf16_row_snap(const MetalBufferHandle& buf, int row, int hidden) {
+    const uint16_t* ptr = static_cast<const uint16_t*>(buf.cpu_ptr) + size_t(row) * size_t(hidden);
+    std::vector<float> snap(17, 0.0f);
+    double sum_sq = 0.0;
+    for (int d = 0; d < hidden; ++d) {
+        float v = bf16_to_f32(ptr[d]);
+        if (d < 16) snap[d] = v;
+        sum_sq += double(v) * double(v);
+    }
+    snap[16] = static_cast<float>(std::sqrt(sum_sq));
+    return snap;
+}
+
+// Sub-allocations packed inside meta_buf_ for a single forward/decode step
+struct StepMetaLayout {
+    size_t tok_ids_off = 0;
+    size_t pos_off = 0;
+    size_t slots_off = 0;
+    size_t tok_seq_off = 0;
+    size_t logit_idx_off = 0;
+    size_t spans_off = 0;
+    size_t sample_params_off = 0;
+    size_t sample_out_off = 0;
+    size_t rep_spans_off = 0;
+    size_t rep_hist_off = 0;
+    size_t total_bytes = 0;
+};
+
+id<MTLComputePipelineState> require_pso(MetalContext& metal, const std::string& fn) {
+    std::string err;
+    void* p = metal.get_pipeline(fn, err);
+    if (!p) {
+        throw std::runtime_error("VoltronEngine: " + err);
+    }
+    return (__bridge id<MTLComputePipelineState>)p;
+}
+
+} // namespace
+
+VoltronEngine::~VoltronEngine() {
+    shutdown();
+}
+
+bool VoltronEngine::init(const EngineOptions& opts, std::string& err) {
+    shutdown();
+    opts_ = opts;
+
+    if (!weights_.load(opts_.model_path, err)) {
+        return false;
+    }
+    if (!metal_.init(opts_.metallib_path, err)) {
+        shutdown();
+        return false;
+    }
+
+    weight_buf_ = metal_.wrap_nocopy_shared(weights_.base_ptr, weights_.mapped_size);
+    if (!weight_buf_.mtl_buffer) {
+        err = "VoltronEngine: failed to wrap mmap weights as zero-copy MTLBuffer";
+        shutdown();
+        return false;
+    }
+
+    if (!kv_.init(metal_, weights_.config, opts_, err)) {
+        shutdown();
+        return false;
+    }
+
+    const auto& cfg = weights_.config;
+    layer_to_ngram_.assign(cfg.num_hidden_layers, -1);
+    for (int i = 0; i < static_cast<int>(cfg.ngram_configs.size()); ++i) {
+        int inj = cfg.ngram_configs[i].inject_layer;
+        if (inj >= 0 && inj < cfg.num_hidden_layers) {
+            layer_to_ngram_[inj] = i;
+        }
+    }
+
+    if (!alloc_scratch(err)) {
+        shutdown();
+        return false;
+    }
+    if (!build_rope_tables(err)) {
+        shutdown();
+        return false;
+    }
+
+    // Pre-warm all compute pipelines so the first token incurs zero JIT stall
+    static const char* kPipelines[] = {
+        "embed_lookup_bf16",
+        "rms_norm_bf16",
+        "rms_norm_residual_add_bf16",
+        "gather_rms_norm_bf16",
+        "swiglu_elem_bf16",
+        "gemv_bf16_m1_bf16",
+        "gemv_bf16_m1_fp32",
+        "gemv_bf16_smallm_bf16",
+        "gemv_bf16_smallm_fp32",
+        "gemv_swiglu_bf16",
+        "gemv_q8_g64_m1_bf16",
+        "gemv_q8_g64_m1_fp32",
+        "gemv_q8_g64_bf16",
+        "gemv_q8_g64_fp32",
+        "gemv_q4_m1_bf16",
+        "gemv_q4_m1_fp32",
+        "gemv_q4_bf16",
+        "gemv_q4_fp32",
+        "gemv_q6_g64_m1_bf16",
+        "gemv_q6_g64_m1_fp32",
+        "gemv_q6_g64_bf16",
+        "gemv_q6_g64_fp32",
+        "gemv_swiglu_q8_g64",
+        "gemv_swiglu_q4",
+        "gemv_swiglu_q6_g64",
+        "gemm_m4_bf16_64x64_bf16",
+        "gemm_m4_bf16_32x64_bf16",
+        "gemm_m4_bf16_64x64_fp32",
+        "gemm_m4_bf16_32x64_fp32",
+        "gemm_m4_q8_g64_bf16",
+        "gemm_m4_q8_g64_fp32",
+        "gemm_m4_q4_bf16",
+        "gemm_m4_q4_fp32",
+        "gemm_m4_q6_g64_bf16",
+        "gemm_m4_q6_g64_fp32",
+        "qk_norm_rope_kv_store",
+        "swa_commit_ring_fp16",
+        "attn_full_single",
+        "attn_full_splitk_pass1",
+        "attn_full_splitk_reduce",
+        "attn_swa_decode",
+        "attn_swa_prefill",
+        "short_conv_fused_bf16",
+        "ngram_hash_lookup",
+        "ngram_update_tok_hist",
+        "ngram_gate_scale_bf16",
+        "ngram_dilated_conv_silu_add_bf16",
+        "apply_rep_penalty_fp32",
+        "sample_logits_kernel",
+    };
+    for (const char* fn : kPipelines) {
+        if (!metal_.get_pipeline(fn, err)) {
+            shutdown();
+            return false;
+        }
+    }
+
+    metal_.commit_residency();
+    return true;
+}
+
+void VoltronEngine::shutdown() {
+    kv_.shutdown(metal_);
+    metal_.free_buffer(x_buf_);
+    metal_.free_buffer(norm_buf_);
+    metal_.free_buffer(q_buf_);
+    metal_.free_buffer(k_buf_);
+    metal_.free_buffer(v_buf_);
+    metal_.free_buffer(attn_out_buf_);
+    metal_.free_buffer(gate_buf_);
+    metal_.free_buffer(bcx_buf_);
+    metal_.free_buffer(conv_out_buf_);
+    metal_.free_buffer(mlp_gate_buf_);
+    metal_.free_buffer(mlp_up_buf_);
+    metal_.free_buffer(mlp_out_buf_);
+    metal_.free_buffer(ngram_emb_buf_);
+    metal_.free_buffer(ngram_k_buf_);
+    metal_.free_buffer(ngram_v_buf_);
+    metal_.free_buffer(ngram_out_buf_);
+    metal_.free_buffer(logits_buf_);
+    metal_.free_buffer(attn_split_buf_);
+    metal_.free_buffer(meta_buf_);
+    metal_.free_buffer(rope_full_inv_freq_);
+    metal_.free_buffer(rope_swa_inv_freq_);
+    metal_.free_buffer(weight_buf_);
+    metal_.shutdown();
+    weights_.unload();
+    layer_to_ngram_.clear();
+}
+
+bool VoltronEngine::alloc_scratch(std::string& err) {
+    const auto& cfg = weights_.config;
+    max_tokens_ = std::max({opts_.prefill_chunk_size,
+                            opts_.max_batch_size * (opts_.spec_draft_tokens + 1),
+                            opts_.max_batch_size,
+                            64});
+
+    int max_ngram_emb = 3072;
+    for (const auto& nc : cfg.ngram_configs) {
+        max_ngram_emb = std::max(max_ngram_emb, nc.embed_dim);
+    }
+
+    const size_t T = static_cast<size_t>(max_tokens_);
+    const size_t H = static_cast<size_t>(cfg.hidden_size);
+    const size_t Q_dim = static_cast<size_t>(cfg.num_attention_heads) * size_t(cfg.head_dim);
+    const size_t KV_dim = static_cast<size_t>(cfg.num_key_value_heads) * size_t(cfg.head_dim);
+    const size_t inter = static_cast<size_t>(cfg.intermediate_size);
+
+    // x_buf_ & norm_buf_ are Shared so LayerDump can read snapshots without extra copies
+    x_buf_        = metal_.alloc_shared(T * H * 2);
+    norm_buf_     = metal_.alloc_shared(T * H * 2);
+    q_buf_        = metal_.alloc_private(T * Q_dim * 2);
+    k_buf_        = metal_.alloc_private(T * KV_dim * 2);
+    v_buf_        = metal_.alloc_private(T * KV_dim * 2);
+    attn_out_buf_ = metal_.alloc_private(T * Q_dim * 2);
+    gate_buf_     = metal_.alloc_private(T * size_t(cfg.num_attention_heads) * sizeof(float));
+    bcx_buf_      = metal_.alloc_private(T * 3 * H * 2);
+    conv_out_buf_ = metal_.alloc_private(T * H * 2);
+    mlp_gate_buf_ = metal_.alloc_private(T * inter * 2);
+    mlp_up_buf_   = metal_.alloc_private(T * inter * 2);
+    mlp_out_buf_  = metal_.alloc_private(T * H * 2);
+    ngram_emb_buf_= metal_.alloc_private(T * size_t(max_ngram_emb) * 2);
+    ngram_k_buf_  = metal_.alloc_private(T * H * 2);
+    ngram_v_buf_  = metal_.alloc_private(T * H * 2);
+    ngram_out_buf_= metal_.alloc_private(T * H * 2);
+
+    const size_t max_logit_rows = static_cast<size_t>(std::max({opts_.max_batch_size, opts_.spec_draft_tokens + 1, 16}));
+    logits_buf_   = metal_.alloc_shared(max_logit_rows * size_t(cfg.vocab_size) * sizeof(float));
+
+    const size_t split_bytes = size_t(opts_.max_batch_size) * size_t(cfg.num_attention_heads) *
+                               size_t(MAX_ATTN_SPLITS) * size_t(SPLIT_STRIDE_F) * sizeof(float);
+    attn_split_buf_ = metal_.alloc_private(split_bytes);
+
+    // 8 MB shared metadata staging buffer (tokens, positions, spans, sampling params, rep penalty history)
+    meta_buf_ = metal_.alloc_shared(8 * 1024 * 1024);
+
+    if (!x_buf_.mtl_buffer || !norm_buf_.mtl_buffer || !q_buf_.mtl_buffer || !k_buf_.mtl_buffer ||
+        !v_buf_.mtl_buffer || !attn_out_buf_.mtl_buffer || !gate_buf_.mtl_buffer || !bcx_buf_.mtl_buffer ||
+        !conv_out_buf_.mtl_buffer || !mlp_gate_buf_.mtl_buffer || !mlp_up_buf_.mtl_buffer ||
+        !mlp_out_buf_.mtl_buffer || !ngram_emb_buf_.mtl_buffer || !ngram_k_buf_.mtl_buffer ||
+        !ngram_v_buf_.mtl_buffer || !ngram_out_buf_.mtl_buffer || !logits_buf_.mtl_buffer ||
+        !attn_split_buf_.mtl_buffer || !meta_buf_.mtl_buffer) {
+        err = "VoltronEngine: failed to allocate scratch buffers";
+        return false;
+    }
+    return true;
+}
+
+bool VoltronEngine::build_rope_tables(std::string& err) {
+    const auto& cfg = weights_.config;
+    const int half_dim = cfg.head_dim / 2;
+
+    rope_full_inv_freq_ = metal_.alloc_shared(size_t(half_dim) * sizeof(float));
+    rope_swa_inv_freq_  = metal_.alloc_shared(size_t(half_dim) * sizeof(float));
+    if (!rope_full_inv_freq_.mtl_buffer || !rope_swa_inv_freq_.mtl_buffer) {
+        err = "VoltronEngine: failed to allocate RoPE inv_freq tables";
+        return false;
+    }
+
+    auto fill_inv_freq = [&](float* dst, float theta, float partial_factor) {
+        int rope_angles = static_cast<int>(partial_factor * cfg.head_dim) / 2;
+        for (int i = 0; i < half_dim; ++i) {
+            if (i < rope_angles) {
+                dst[i] = static_cast<float>(1.0 / std::pow(double(theta), double(2 * i) / double(cfg.head_dim)));
+            } else {
+                dst[i] = 0.0f;
+            }
+        }
+    };
+
+    fill_inv_freq(static_cast<float*>(rope_full_inv_freq_.cpu_ptr),
+                  cfg.full_rope_theta, cfg.full_partial_rotary_factor);
+    fill_inv_freq(static_cast<float*>(rope_swa_inv_freq_.cpu_ptr),
+                  cfg.sliding_rope_theta, cfg.sliding_partial_rotary_factor);
+    return true;
+}
+
+void VoltronEngine::encode_linear(
+    void* enc_ptr,
+    const std::string& weight_name,
+    MetalBufferHandle& in_buf, size_t in_off,
+    MetalBufferHandle& out_buf, size_t out_off,
+    int M, int N, int K,
+    bool out_fp32)
+{
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_ptr;
+    const TensorEntry* w = weights_.find(weight_name);
+    if (!w) {
+        throw std::runtime_error("VoltronEngine: missing weight tensor " + weight_name);
+    }
+
+    id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
+    id<MTLBuffer> ibuf = mtl_buf(in_buf);
+    id<MTLBuffer> obuf = mtl_buf(out_buf);
+    const size_t out_elem_sz = out_fp32 ? sizeof(float) : sizeof(uint16_t);
+    const bool allow_m4 = opts_.use_metal4_gemm && metal_.supports_metal4();
+
+    if (w->dtype == DType::BF16) {
+        if (M == 1) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemv_bf16_m1_fp32" : "gemv_bf16_m1_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ibuf offset:in_off atIndex:0];
+            [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+            [enc setBuffer:obuf offset:out_off atIndex:2];
+            [enc setBytes:&N length:sizeof(N) atIndex:3];
+            [enc setBytes:&K length:sizeof(K) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (M <= 4 || !allow_m4) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemv_bf16_smallm_fp32" : "gemv_bf16_smallm_bf16");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
+                [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+                [enc setBuffer:obuf offset:out_off + size_t(m0) * size_t(N) * out_elem_sz atIndex:2];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:3];
+                [enc setBytes:&N length:sizeof(N) atIndex:4];
+                [enc setBytes:&K length:sizeof(K) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else {
+            const bool use64 = (M >= 32);
+            const char* fn = use64
+                ? (out_fp32 ? "gemm_m4_bf16_64x64_fp32" : "gemm_m4_bf16_64x64_bf16")
+                : (out_fp32 ? "gemm_m4_bf16_32x64_fp32" : "gemm_m4_bf16_32x64_bf16");
+            const int bm = use64 ? 64 : 32;
+            id<MTLComputePipelineState> pso = require_pso(metal_, fn);
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ibuf offset:in_off atIndex:0];
+            [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+            [enc setBuffer:obuf offset:out_off atIndex:2];
+            [enc setBytes:&M length:sizeof(M) atIndex:3];
+            [enc setBytes:&N length:sizeof(N) atIndex:4];
+            [enc setBytes:&K length:sizeof(K) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + bm - 1) / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        return;
+    }
+
+    if (w->dtype == DType::Q8_G64) {
+        if (M <= 4 || !allow_m4) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemv_q8_g64_fp32" : "gemv_q8_g64_bf16");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
+                [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
+                [enc setBuffer:obuf offset:out_off + size_t(m0) * size_t(N) * out_elem_sz atIndex:3];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:4];
+                [enc setBytes:&N length:sizeof(N) atIndex:5];
+                [enc setBytes:&K length:sizeof(K) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemm_m4_q8_g64_fp32" : "gemm_m4_q8_g64_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ibuf offset:in_off atIndex:0];
+            [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+            [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
+            [enc setBuffer:obuf offset:out_off atIndex:3];
+            [enc setBytes:&M length:sizeof(M) atIndex:4];
+            [enc setBytes:&N length:sizeof(N) atIndex:5];
+            [enc setBytes:&K length:sizeof(K) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        return;
+    }
+
+    if (w->dtype == DType::Q4_G64 || w->dtype == DType::Q4_G32) {
+        const int gsize = (w->dtype == DType::Q4_G32) ? 32 : 64;
+        const int gshift = (w->dtype == DType::Q4_G32) ? 2 : 3;
+        if (M <= 4 || !allow_m4) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemv_q4_fp32" : "gemv_q4_bf16");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
+                [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
+                [enc setBuffer:wbuf offset:w->biases_offset atIndex:3];
+                [enc setBuffer:obuf offset:out_off + size_t(m0) * size_t(N) * out_elem_sz atIndex:4];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:5];
+                [enc setBytes:&N length:sizeof(N) atIndex:6];
+                [enc setBytes:&K length:sizeof(K) atIndex:7];
+                [enc setBytes:&gshift length:sizeof(gshift) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemm_m4_q4_fp32" : "gemm_m4_q4_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ibuf offset:in_off atIndex:0];
+            [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+            [enc setBuffer:wbuf offset:w->scales_offset atIndex:2];
+            [enc setBuffer:wbuf offset:w->biases_offset atIndex:3];
+            [enc setBuffer:obuf offset:out_off atIndex:4];
+            [enc setBytes:&M length:sizeof(M) atIndex:5];
+            [enc setBytes:&N length:sizeof(N) atIndex:6];
+            [enc setBytes:&K length:sizeof(K) atIndex:7];
+            [enc setBytes:&gsize length:sizeof(gsize) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        return;
+    }
+
+    if (w->dtype == DType::Q6_G64) {
+        if (M <= 4 || !allow_m4) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemv_q6_g64_fp32" : "gemv_q6_g64_bf16");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                int mc = std::min(4, M - m0);
+                [enc setBuffer:ibuf offset:in_off + size_t(m0) * size_t(K) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w->extra_offset atIndex:2];
+                [enc setBuffer:wbuf offset:w->scales_offset atIndex:3];
+                [enc setBuffer:wbuf offset:w->biases_offset atIndex:4];
+                [enc setBuffer:obuf offset:out_off + size_t(m0) * size_t(N) * out_elem_sz atIndex:5];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:6];
+                [enc setBytes:&N length:sizeof(N) atIndex:7];
+                [enc setBytes:&K length:sizeof(K) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else {
+            id<MTLComputePipelineState> pso = require_pso(metal_, out_fp32 ? "gemm_m4_q6_g64_fp32" : "gemm_m4_q6_g64_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ibuf offset:in_off atIndex:0];
+            [enc setBuffer:wbuf offset:w->data_offset atIndex:1];
+            [enc setBuffer:wbuf offset:w->extra_offset atIndex:2];
+            [enc setBuffer:wbuf offset:w->scales_offset atIndex:3];
+            [enc setBuffer:wbuf offset:w->biases_offset atIndex:4];
+            [enc setBuffer:obuf offset:out_off atIndex:5];
+            [enc setBytes:&M length:sizeof(M) atIndex:6];
+            [enc setBytes:&N length:sizeof(N) atIndex:7];
+            [enc setBytes:&K length:sizeof(K) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        return;
+    }
+
+    throw std::runtime_error("VoltronEngine: unsupported linear weight dtype for " + weight_name);
+}
+
+void VoltronEngine::encode_swiglu_up_gate(
+    void* enc_ptr,
+    const std::string& w1_name,
+    const std::string& w3_name,
+    MetalBufferHandle& in_buf,
+    MetalBufferHandle& act_out_buf,
+    int M, int inter, int hidden)
+{
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_ptr;
+    const TensorEntry* w1 = weights_.find(w1_name);
+    const TensorEntry* w3 = weights_.find(w3_name);
+    if (!w1 || !w3) {
+        throw std::runtime_error("VoltronEngine: missing MLP weight " + w1_name + " / " + w3_name);
+    }
+
+    const bool allow_m4 = opts_.use_metal4_gemm && metal_.supports_metal4();
+    // Fused SwiGLU GEMV for small M (1..4) — cuts X/W reads in half; Metal 4 GEMM for M > 4!
+    if ((M <= 4 || !allow_m4) && w1->dtype == w3->dtype) {
+        id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
+        id<MTLBuffer> ibuf = mtl_buf(in_buf);
+        id<MTLBuffer> obuf = mtl_buf(act_out_buf);
+        if (w1->dtype == DType::BF16) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, "gemv_swiglu_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ibuf offset:0 atIndex:0];
+            [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
+            [enc setBuffer:wbuf offset:w3->data_offset atIndex:2];
+            [enc setBuffer:obuf offset:0 atIndex:3];
+            [enc setBytes:&inter length:sizeof(inter) atIndex:4];
+            [enc setBytes:&hidden length:sizeof(hidden) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((inter + 3) / 4, M, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        if (w1->dtype == DType::Q8_G64) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, "gemv_swiglu_q8_g64");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
+                [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w1->scales_offset atIndex:2];
+                [enc setBuffer:wbuf offset:w3->data_offset atIndex:3];
+                [enc setBuffer:wbuf offset:w3->scales_offset atIndex:4];
+                [enc setBuffer:obuf offset:size_t(m0) * size_t(inter) * 2 atIndex:5];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:6];
+                [enc setBytes:&inter length:sizeof(inter) atIndex:7];
+                [enc setBytes:&hidden length:sizeof(hidden) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((inter + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            return;
+        }
+        if (w1->dtype == DType::Q4_G64 || w1->dtype == DType::Q4_G32) {
+            const int gshift = (w1->dtype == DType::Q4_G32) ? 2 : 3;
+            id<MTLComputePipelineState> pso = require_pso(metal_, "gemv_swiglu_q4");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
+                [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w1->scales_offset atIndex:2];
+                [enc setBuffer:wbuf offset:w1->biases_offset atIndex:3];
+                [enc setBuffer:wbuf offset:w3->data_offset atIndex:4];
+                [enc setBuffer:wbuf offset:w3->scales_offset atIndex:5];
+                [enc setBuffer:wbuf offset:w3->biases_offset atIndex:6];
+                [enc setBuffer:obuf offset:size_t(m0) * size_t(inter) * 2 atIndex:7];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:8];
+                [enc setBytes:&inter length:sizeof(inter) atIndex:9];
+                [enc setBytes:&hidden length:sizeof(hidden) atIndex:10];
+                [enc setBytes:&gshift length:sizeof(gshift) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake((inter + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            return;
+        }
+        if (w1->dtype == DType::Q6_G64) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, "gemv_swiglu_q6_g64");
+            [enc setComputePipelineState:pso];
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                int mc = std::min(8, M - m0);
+                [enc setBuffer:ibuf offset:size_t(m0) * size_t(hidden) * 2 atIndex:0];
+                [enc setBuffer:wbuf offset:w1->data_offset atIndex:1];
+                [enc setBuffer:wbuf offset:w1->extra_offset atIndex:2];
+                [enc setBuffer:wbuf offset:w1->scales_offset atIndex:3];
+                [enc setBuffer:wbuf offset:w1->biases_offset atIndex:4];
+                [enc setBuffer:wbuf offset:w3->data_offset atIndex:5];
+                [enc setBuffer:wbuf offset:w3->extra_offset atIndex:6];
+                [enc setBuffer:wbuf offset:w3->scales_offset atIndex:7];
+                [enc setBuffer:wbuf offset:w3->biases_offset atIndex:8];
+                [enc setBuffer:obuf offset:size_t(m0) * size_t(inter) * 2 atIndex:9];
+                [enc setBytes:&mc length:sizeof(mc) atIndex:10];
+                [enc setBytes:&inter length:sizeof(inter) atIndex:11];
+                [enc setBytes:&hidden length:sizeof(hidden) atIndex:12];
+                [enc dispatchThreadgroups:MTLSizeMake((inter + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            return;
+        }
+    }
+
+    // Large M (>4): Metal 4 GEMM for w1 and w3, then vectorized elementwise SwiGLU
+    encode_linear(enc_ptr, w1_name, in_buf, 0, act_out_buf, 0, M, inter, hidden, false);
+    encode_linear(enc_ptr, w3_name, in_buf, 0, mlp_up_buf_, 0, M, inter, hidden, false);
+    int total = M * inter;
+    id<MTLComputePipelineState> pso = require_pso(metal_, "swiglu_elem_bf16");
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:mtl_buf(act_out_buf) offset:0 atIndex:0];
+    [enc setBuffer:mtl_buf(mlp_up_buf_) offset:0 atIndex:1];
+    [enc setBytes:&total length:sizeof(total) atIndex:2];
+    int n_threads = (total + 3) / 4;
+    [enc dispatchThreadgroups:MTLSizeMake((n_threads + 255) / 256, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+namespace {
+
+// Upload per-step metadata into meta_buf_ and page table into kv.page_table_buf
+StepMetaLayout upload_batch_meta(
+    const BatchInput& batch,
+    KVCacheManager& kv,
+    MetalBufferHandle& meta_buf,
+    const std::vector<SamplingParams>* sample_params,
+    const std::vector<uint32_t>* step_counters,
+    bool& out_has_rep_penalty,
+    int& out_max_rep_hist)
+{
+    const int T = static_cast<int>(batch.token_ids.size());
+    const int B = static_cast<int>(batch.seqs.size());
+    const int L = static_cast<int>(batch.logit_indices.size());
+
+    // Build contiguous per-sequence spans
+    std::vector<SeqSpan> spans(B);
+    for (int b = 0; b < B; ++b) {
+        spans[b] = {-1, 0, 0, batch.seqs[b]->slot_id};
+    }
+    for (int t = 0; t < T; ++t) {
+        int b = batch.token_seq_idx[t];
+        if (spans[b].tok_start < 0) {
+            spans[b].tok_start = t;
+            spans[b].start_pos = batch.positions[t];
+            spans[b].slot_id   = batch.seq_slots[t];
+        }
+        spans[b].tok_count += 1;
+    }
+
+    // Upload page tables for active sequences
+    int32_t* pt_cpu = static_cast<int32_t*>(kv.page_table_buf.cpu_ptr);
+    const int max_pages = kv.max_pages_per_seq();
+    for (int b = 0; b < B; ++b) {
+        const SeqState* s = batch.seqs[b];
+        int32_t* row = pt_cpu + size_t(s->slot_id) * size_t(max_pages);
+        if (!s->pages.empty()) {
+            std::memcpy(row, s->pages.data(), s->pages.size() * sizeof(int32_t));
+        }
+    }
+
+    // Deduplicate history IDs if any sequence requests repetition_penalty != 1.0f
+    out_has_rep_penalty = false;
+    out_max_rep_hist = 0;
+    std::vector<RepPenaltySpan> rep_spans;
+    std::vector<int32_t> rep_hist_packed;
+    if (sample_params) {
+        rep_spans.resize(B);
+        for (int b = 0; b < B; ++b) {
+            float rp = (*sample_params)[b].repetition_penalty;
+            rep_spans[b].hist_offset = static_cast<int32_t>(rep_hist_packed.size());
+            rep_spans[b].penalty = rp;
+            rep_spans[b].pad = 0;
+            if (rp != 1.0f) {
+                out_has_rep_penalty = true;
+                std::unordered_set<int32_t> seen;
+                const auto& hist = batch.seqs[b]->token_history;
+                seen.reserve(hist.size() + 1);
+                for (int32_t id : hist) {
+                    if (seen.insert(id).second) rep_hist_packed.push_back(id);
+                }
+                // Include current input token in repetition history (matches scheduler.cpp history!)
+                int cur_tok = batch.token_ids[spans[b].tok_start];
+                if (seen.insert(cur_tok).second) rep_hist_packed.push_back(cur_tok);
+            }
+            rep_spans[b].hist_count = static_cast<int32_t>(rep_hist_packed.size()) - rep_spans[b].hist_offset;
+            out_max_rep_hist = std::max(out_max_rep_hist, rep_spans[b].hist_count);
+        }
+    }
+
+    // Lay out subregions in meta_buf_ with 256-byte alignment
+    StepMetaLayout lay;
+    size_t off = 0;
+    lay.tok_ids_off = off;       off = align_up(off + std::max(1, T) * sizeof(int32_t));
+    lay.pos_off = off;           off = align_up(off + std::max(1, T) * sizeof(int32_t));
+    lay.slots_off = off;         off = align_up(off + std::max(1, T) * sizeof(int32_t));
+    lay.tok_seq_off = off;       off = align_up(off + std::max(1, T) * sizeof(int32_t));
+    lay.logit_idx_off = off;     off = align_up(off + std::max(1, L) * sizeof(int32_t));
+    lay.spans_off = off;         off = align_up(off + std::max(1, B) * sizeof(SeqSpan));
+    lay.sample_params_off = off; off = align_up(off + std::max(1, B) * sizeof(GpuSampleParam));
+    lay.sample_out_off = off;    off = align_up(off + std::max(1, B) * sizeof(GpuSampleOut));
+    lay.rep_spans_off = off;     off = align_up(off + std::max(1, B) * sizeof(RepPenaltySpan));
+    lay.rep_hist_off = off;      off = align_up(off + std::max<size_t>(1, rep_hist_packed.size()) * sizeof(int32_t));
+    lay.total_bytes = off;
+
+    if (lay.total_bytes > meta_buf.length) {
+        throw std::runtime_error("VoltronEngine: step metadata exceeds meta_buf capacity");
+    }
+
+    uint8_t* base = static_cast<uint8_t*>(meta_buf.cpu_ptr);
+    if (T > 0) {
+        std::memcpy(base + lay.tok_ids_off, batch.token_ids.data(), size_t(T) * sizeof(int32_t));
+        std::memcpy(base + lay.pos_off, batch.positions.data(), size_t(T) * sizeof(int32_t));
+        std::memcpy(base + lay.slots_off, batch.seq_slots.data(), size_t(T) * sizeof(int32_t));
+        std::memcpy(base + lay.tok_seq_off, batch.token_seq_idx.data(), size_t(T) * sizeof(int32_t));
+    }
+    if (L > 0) {
+        std::memcpy(base + lay.logit_idx_off, batch.logit_indices.data(), size_t(L) * sizeof(int32_t));
+    }
+    if (B > 0) {
+        std::memcpy(base + lay.spans_off, spans.data(), size_t(B) * sizeof(SeqSpan));
+    }
+    if (sample_params && step_counters) {
+        auto* gp = reinterpret_cast<GpuSampleParam*>(base + lay.sample_params_off);
+        for (int b = 0; b < B; ++b) {
+            const auto& sp = (*sample_params)[b];
+            gp[b].temperature     = sp.temperature;
+            gp[b].top_p           = sp.top_p;
+            gp[b].top_k           = sp.top_k;
+            gp[b].step            = (*step_counters)[b];
+            gp[b].seed            = sp.seed;
+            gp[b].return_logprobs = sp.return_logprobs ? 1 : 0;
+            gp[b].pad             = 0;
+        }
+        std::memcpy(base + lay.rep_spans_off, rep_spans.data(), size_t(B) * sizeof(RepPenaltySpan));
+        if (!rep_hist_packed.empty()) {
+            std::memcpy(base + lay.rep_hist_off, rep_hist_packed.data(), rep_hist_packed.size() * sizeof(int32_t));
+        }
+    }
+    return lay;
+}
+
+} // namespace
+
+// Helper: run full 24-layer + 6-Ngram + final norm + LM head (+ optional GPU sampling)
+// When dump == nullptr, executes in ONE SINGLE MTLCommandBuffer with ZERO mid-pass syncs!
+bool VoltronEngine::forward_logits(const BatchInput& batch, std::vector<float>& out_logits, LayerDump* dump) {
+    @autoreleasepool {
+        const auto& cfg = weights_.config;
+        const int T = static_cast<int>(batch.token_ids.size());
+        const int B = static_cast<int>(batch.seqs.size());
+        const int num_logits = static_cast<int>(batch.logit_indices.size());
+        if (T <= 0 || B <= 0 || T > max_tokens_) return false;
+
+        bool has_rep = false;
+        int max_rep = 0;
+        StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_, nullptr, nullptr, has_rep, max_rep);
+
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
+        id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
+        id<MTLBuffer> mbuf = mtl_buf(meta_buf_);
+
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        auto sync_for_dump = [&]() {
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            cmd = [queue commandBuffer];
+            enc = [cmd computeCommandEncoder];
+        };
+
+        // 1. Embedding lookup
+        {
+            const TensorEntry* emb = weights_.find("model.embed_tokens.weight");
+            if (!emb) return false;
+            id<MTLComputePipelineState> pso = require_pso(metal_, "embed_lookup_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:wbuf offset:emb->data_offset atIndex:0];
+            [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:1];
+            [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:2];
+            int hidden = cfg.hidden_size;
+            [enc setBytes:&hidden length:sizeof(hidden) atIndex:3];
+            [enc setBytes:&T length:sizeof(T) atIndex:4];
+            int h4 = hidden / 4;
+            [enc dispatchThreadgroups:MTLSizeMake((h4 + 255) / 256, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        if (dump) {
+            sync_for_dump();
+            dump->embed_head = capture_bf16_row_snap(x_buf_, T - 1, cfg.hidden_size);
+            dump->pre_ngram_layers.resize(cfg.num_hidden_layers);
+            dump->post_ngram_layers.resize(cfg.num_hidden_layers);
+        }
+
+        const bool is_fp8_kv = (kv_.kv_dtype() == KVDType::FP8_E4M3);
+        int max_pos = 0;
+        for (int p : batch.positions) max_pos = std::max(max_pos, p);
+
+        const int H = cfg.hidden_size;
+        const int Q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const int KV_dim = cfg.num_key_value_heads * cfg.head_dim;
+        const int inter = cfg.intermediate_size;
+        const float eps = cfg.norm_eps;
+        const int use_sandwich = cfg.use_sandwich_norm ? 1 : 0;
+
+        // 2. 24-layer LFM3 Tri-Hybrid Backbone + 6 Domain-Gated N-gram Layers
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l) + ".";
+            const LayerType ltype = cfg.layer_types[l];
+
+            // Pre-operator RMSNorm: norm_buf_ = RMSNorm(x_buf_, operator_norm)
+            {
+                const TensorEntry* wn = weights_.find(lp + "operator_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:wbuf offset:wn->data_offset atIndex:1];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            if (ltype == LayerType::CONV) {
+                // ShortConv: in_proj -> fused(B*x, causal_conv1d, C*out) -> out_proj
+                encode_linear((__bridge void*)enc, lp + "conv.in_proj.weight",
+                              norm_buf_, 0, bcx_buf_, 0, T, 3 * H, H, false);
+                {
+                    const TensorEntry* cw = weights_.find(lp + "conv.conv.weight");
+                    ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B};
+                    id<MTLComputePipelineState> pso = require_pso(metal_, "short_conv_fused_bf16");
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:mtl_buf(bcx_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:wbuf offset:cw->data_offset atIndex:1];
+                    [enc setBuffer:mtl_buf(kv_.conv_state_pool) offset:0 atIndex:2];
+                    [enc setBuffer:mtl_buf(conv_out_buf_) offset:0 atIndex:3];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                encode_linear((__bridge void*)enc, lp + "conv.out_proj.weight",
+                              conv_out_buf_, 0, mlp_out_buf_, 0, T, H, H, false);
+            } else {
+                // Full or Sliding Attention
+                const bool is_full = (ltype == LayerType::FULL_ATTENTION);
+                encode_linear((__bridge void*)enc, lp + "self_attn.q_proj.weight",
+                              norm_buf_, 0, q_buf_, 0, T, Q_dim, H, false);
+                encode_linear((__bridge void*)enc, lp + "self_attn.k_proj.weight",
+                              norm_buf_, 0, k_buf_, 0, T, KV_dim, H, false);
+                encode_linear((__bridge void*)enc, lp + "self_attn.v_proj.weight",
+                              norm_buf_, 0, v_buf_, 0, T, KV_dim, H, false);
+                encode_linear((__bridge void*)enc, lp + "self_attn.gate_proj.weight",
+                              norm_buf_, 0, gate_buf_, 0, T, cfg.num_attention_heads, H, true);
+
+                // QK Norm + NeoX RoPE (+ KV store when full or SWA decode)
+                AttnNormRopeParams nrp{};
+                nrp.T = T;
+                nrp.num_q_heads = cfg.num_attention_heads;
+                nrp.num_kv_heads = cfg.num_key_value_heads;
+                nrp.head_dim = cfg.head_dim;
+                nrp.eps = eps;
+                nrp.layer_dense_idx = is_full ? kv_.full_idx(l) : kv_.swa_idx(l);
+                nrp.num_type_layers = is_full ? cfg.num_full_attn_layers() : cfg.num_sliding_attn_layers();
+                nrp.num_pages = kv_.num_pages_total();
+                nrp.page_size = kv_.page_size();
+                nrp.max_pages_per_seq = kv_.max_pages_per_seq();
+                nrp.sliding_window = cfg.sliding_window;
+                if (is_full) {
+                    nrp.store_mode = is_fp8_kv ? 2 : 1;
+                } else {
+                    nrp.store_mode = batch.is_pure_decode ? 3 : 0; // SWA prefill commits ring AFTER attn!
+                }
+
+                {
+                    const TensorEntry* qnw = weights_.find(lp + "self_attn.q_norm.weight");
+                    const TensorEntry* knw = weights_.find(lp + "self_attn.k_norm.weight");
+                    id<MTLComputePipelineState> pso = require_pso(metal_, "qk_norm_rope_kv_store");
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:wbuf offset:qnw->data_offset atIndex:3];
+                    [enc setBuffer:wbuf offset:knw->data_offset atIndex:4];
+                    [enc setBuffer:mtl_buf(is_full ? rope_full_inv_freq_ : rope_swa_inv_freq_) offset:0 atIndex:5];
+                    [enc setBuffer:mbuf offset:meta.pos_off atIndex:6];
+                    [enc setBuffer:mbuf offset:meta.slots_off atIndex:7];
+                    [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:8];
+                    [enc setBuffer:mtl_buf(is_full ? kv_.full_k_pool : kv_.swa_k_pool) offset:0 atIndex:9];
+                    [enc setBuffer:mtl_buf(is_full ? kv_.full_v_pool : kv_.swa_v_pool) offset:0 atIndex:10];
+                    [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:11];
+                    [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:12];
+                    [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:13];
+                    [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:14];
+                    [enc setBytes:&nrp length:sizeof(nrp) atIndex:15];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads + cfg.num_key_value_heads, T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+
+                // Causal GQA Attention + Fused Per-Head Sigmoid Gate
+                AttnParams ap{};
+                ap.T = T;
+                ap.B_seqs = B;
+                ap.num_q_heads = cfg.num_attention_heads;
+                ap.num_kv_heads = cfg.num_key_value_heads;
+                ap.head_dim = cfg.head_dim;
+                ap.scale = 1.0f / std::sqrt(float(cfg.head_dim));
+                ap.layer_dense_idx = nrp.layer_dense_idx;
+                ap.num_type_layers = nrp.num_type_layers;
+                ap.num_pages = kv_.num_pages_total();
+                ap.page_size = kv_.page_size();
+                ap.max_pages_per_seq = kv_.max_pages_per_seq();
+                ap.sliding_window = cfg.sliding_window;
+                ap.is_fp8 = is_fp8_kv ? 1 : 0;
+
+                if (is_full) {
+                    if (batch.is_pure_decode && (max_pos + 1) >= 256) {
+                        int n_splits = std::min(MAX_ATTN_SPLITS, std::max(4, (max_pos + 1 + 63) / 64));
+                        ap.num_splits = n_splits;
+                        id<MTLComputePipelineState> p1 = require_pso(metal_, "attn_full_splitk_pass1");
+                        [enc setComputePipelineState:p1];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:9];
+                        [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:10];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_splits, cfg.num_attention_heads, B)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        id<MTLComputePipelineState> p2 = require_pso(metal_, "attn_full_splitk_reduce");
+                        [enc setComputePipelineState:p2];
+                        [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:2];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "attn_full_single");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:2];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:9];
+                        [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:10];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:11];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:12];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, cfg.num_attention_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                } else {
+                    if (batch.is_pure_decode) {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "attn_swa_decode");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:2];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.swa_k_pool) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.swa_v_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:6];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, cfg.num_attention_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "attn_swa_prefill");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:2];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:3];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:4];
+                        [enc setBuffer:mbuf offset:meta.tok_seq_off atIndex:5];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.swa_k_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.swa_v_pool) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:9];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, cfg.num_attention_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        // Commit last min(tok_count, W) tokens to SWA ring pool after prefill attn
+                        id<MTLComputePipelineState> cpso = require_pso(metal_, "swa_commit_ring_fp16");
+                        [enc setComputePipelineState:cpso];
+                        [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.swa_k_pool) offset:0 atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.swa_v_pool) offset:0 atIndex:4];
+                        [enc setBytes:&nrp length:sizeof(nrp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_key_value_heads, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(cfg.head_dim, 1, 1)];
+                    }
+                }
+
+                // Output projection: mlp_out_buf_ = o_proj(attn_out_buf_)
+                encode_linear((__bridge void*)enc, lp + "self_attn.o_proj.weight",
+                              attn_out_buf_, 0, mlp_out_buf_, 0, T, H, Q_dim, false);
+            }
+
+            // Sandwich post_operator_norm + residual add into x_buf_
+            {
+                const TensorEntry* pon = weights_.find(lp + "post_operator_norm.weight");
+                const TensorEntry* fallback_n = weights_.find(lp + "operator_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_residual_add_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                [enc setBuffer:wbuf offset:(pon ? pon->data_offset : fallback_n->data_offset) atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // Pre-FFN RMSNorm
+            {
+                const TensorEntry* fn = weights_.find(lp + "ffn_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:wbuf offset:fn->data_offset atIndex:1];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // SwiGLU MLP: w1 + w3 + SiLU * mul -> w2
+            encode_swiglu_up_gate((__bridge void*)enc,
+                                  lp + "feed_forward.w1.weight",
+                                  lp + "feed_forward.w3.weight",
+                                  norm_buf_, mlp_gate_buf_, T, inter, H);
+            encode_linear((__bridge void*)enc, lp + "feed_forward.w2.weight",
+                          mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+
+            // Sandwich post_ffn_norm + residual add into x_buf_
+            {
+                const TensorEntry* pfn = weights_.find(lp + "post_ffn_norm.weight");
+                const TensorEntry* fallback_n = weights_.find(lp + "ffn_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_residual_add_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                [enc setBuffer:wbuf offset:(pfn ? pfn->data_offset : fallback_n->data_offset) atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            if (dump) {
+                sync_for_dump();
+                dump->pre_ngram_layers[l] = capture_bf16_row_snap(x_buf_, T - 1, H);
+            }
+
+            // Domain-Gated Conditional N-gram Memory Injection (100% GPU-resident!)
+            const int ng_idx = layer_to_ngram_[l];
+            if (opts_.enable_ngram && ng_idx >= 0) {
+                const auto& nc = cfg.ngram_configs[ng_idx];
+                const std::string np = "ngram." + std::to_string(ng_idx) + ".";
+                const TensorEntry* tbl = weights_.find(np + "table.weight");
+                if (tbl) {
+                    const TensorEntry* mults = weights_.find(np + "layer_multipliers");
+                    const TensorEntry* vsz   = weights_.find(np + "head_vocab_sizes");
+                    const TensorEntry* hoffs = weights_.find(np + "head_offsets");
+                    const bool is_i8 = (tbl->dtype == DType::INT8_ROW);
+
+                    // 1. Multi-order hash + table gather -> ngram_emb_buf_
+                    NgramHashParams hp{};
+                    hp.T = T;
+                    hp.B_seqs = B;
+                    hp.ngram_idx = ng_idx;
+                    hp.num_ngram = static_cast<int>(cfg.ngram_configs.size());
+                    hp.n_heads = nc.n_heads();
+                    hp.heads_per_ngram = nc.heads_per_ngram;
+                    hp.head_dim = nc.head_dim();
+                    hp.embed_dim = nc.embed_dim;
+                    hp.eos_token_id = nc.eos_token_id;
+                    hp.pad_token_id = nc.pad_token_id;
+                    hp.is_int8_row = is_i8 ? 1 : 0;
+
+                    {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_hash_lookup");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                        [enc setBuffer:mbuf offset:meta.tok_seq_off atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:3];
+                        [enc setBuffer:wbuf offset:mults->data_offset atIndex:4];
+                        [enc setBuffer:wbuf offset:vsz->data_offset atIndex:5];
+                        [enc setBuffer:wbuf offset:hoffs->data_offset atIndex:6];
+                        [enc setBuffer:wbuf offset:tbl->data_offset atIndex:7];
+                        [enc setBuffer:wbuf offset:tbl->data_offset atIndex:8];
+                        [enc setBuffer:wbuf offset:(is_i8 ? tbl->scales_offset : tbl->data_offset) atIndex:9];
+                        [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:10];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake(hp.n_heads, T, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+
+                    // 2. Update tok_hist_pool after lookup
+                    {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_update_tok_hist");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:1];
+                        [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:2];
+                        [enc setBytes:&hp.ngram_idx length:sizeof(hp.ngram_idx) atIndex:3];
+                        [enc setBytes:&hp.num_ngram length:sizeof(hp.num_ngram) atIndex:4];
+                        [enc setBytes:&B length:sizeof(B) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    }
+
+                    // 3. key_proj and value_proj
+                    encode_linear((__bridge void*)enc, np + "key_proj.weight",
+                                  ngram_emb_buf_, 0, ngram_k_buf_, 0, T, H, nc.embed_dim, false);
+                    encode_linear((__bridge void*)enc, np + "value_proj.weight",
+                                  ngram_emb_buf_, 0, ngram_v_buf_, 0, T, H, nc.embed_dim, false);
+
+                    // 4. Context gate + Domain gate + scale ngram_v_buf_ in-place
+                    {
+                        const TensorEntry* nk = weights_.find(np + "norm_key.weight");
+                        const TensorEntry* nq = weights_.find(np + "norm_query.weight");
+                        const TensorEntry* dn = nc.use_domain_gate ? weights_.find(np + "domain_norm.weight") : nq;
+                        const TensorEntry* dgw = nc.use_domain_gate ? weights_.find(np + "domain_gate.weight") : nq;
+                        const TensorEntry* dgb = nc.use_domain_gate ? weights_.find(np + "domain_gate.bias") : nq;
+
+                        NgramGateParams gp{T, H, nc.norm_eps, nc.pad_token_id, nc.use_domain_gate ? 1 : 0};
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_gate_scale_bf16");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:2];
+                        [enc setBuffer:wbuf offset:nk->data_offset atIndex:3];
+                        [enc setBuffer:wbuf offset:nq->data_offset atIndex:4];
+                        [enc setBuffer:wbuf offset:dn->data_offset atIndex:5];
+                        [enc setBuffer:wbuf offset:dgw->data_offset atIndex:6];
+                        [enc setBuffer:wbuf offset:dgb->data_offset atIndex:7];
+                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:8];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+
+                    // 5. Causal dilated conv1d (kernel=4, dilation=2) + SiLU + residual add into x_buf_
+                    {
+                        const TensorEntry* ncw = weights_.find(np + "conv.weight");
+                        NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_dilated_conv_silu_add_bf16");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:wbuf offset:ncw->data_offset atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
+                        [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+            }
+
+            if (dump) {
+                sync_for_dump();
+                dump->post_ngram_layers[l] = capture_bf16_row_snap(x_buf_, T - 1, H);
+            }
+        }
+
+        // 3. Final RMSNorm + LM Head (only for requested logit_indices!)
+        if (num_logits > 0) {
+            const TensorEntry* fn = weights_.find("model.embedding_norm.weight");
+            {
+                id<MTLComputePipelineState> pso = require_pso(metal_, "gather_rms_norm_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:wbuf offset:fn->data_offset atIndex:1];
+                [enc setBuffer:mbuf offset:meta.logit_idx_off atIndex:2];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:3];
+                [enc setBytes:&H length:sizeof(H) atIndex:4];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(num_logits, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            if (dump) {
+                sync_for_dump();
+                dump->final_norm_head = capture_bf16_row_snap(norm_buf_, num_logits - 1, H);
+            }
+
+            const std::string lm_name = (cfg.tie_word_embeddings || !weights_.has("lm_head.weight"))
+                ? "model.embed_tokens.weight"
+                : "lm_head.weight";
+            encode_linear((__bridge void*)enc, lm_name,
+                          norm_buf_, 0, logits_buf_, 0, num_logits, cfg.vocab_size, H, true);
+        }
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        if ([cmd status] == MTLCommandBufferStatusError) {
+            std::cerr << "Metal command buffer error: "
+                      << ([[cmd error] localizedDescription] ? [[[cmd error] localizedDescription] UTF8String] : "unknown")
+                      << "\n";
+            return false;
+        }
+
+        double gpu_start = [cmd GPUStartTime];
+        double gpu_end = [cmd GPUEndTime];
+        if (gpu_end > gpu_start) {
+            last_gpu_ms_ = (gpu_end - gpu_start) * 1000.0;
+        }
+
+        if (num_logits > 0) {
+            const size_t total_f = size_t(num_logits) * size_t(cfg.vocab_size);
+            out_logits.resize(total_f);
+            std::memcpy(out_logits.data(), logits_buf_.cpu_ptr, total_f * sizeof(float));
+            if (dump) {
+                const float* last_row = out_logits.data() + size_t(num_logits - 1) * size_t(cfg.vocab_size);
+                dump->logits.assign(last_row, last_row + cfg.vocab_size);
+            }
+        } else {
+            out_logits.clear();
+        }
+        return true;
+    }
+}
+
+// Fast GPU-resident c1 / cN decode step: ENTIRE 24-layer + 6-Ngram + LM Head + GPU Sampling in ONE MTLCommandBuffer!
+// Reads back only 8 * B bytes (token_id + logprob per sequence)!
+bool VoltronEngine::decode_step_sample(
+    const BatchInput& batch,
+    const std::vector<SamplingParams>& params,
+    const std::vector<uint32_t>& step_counters,
+    std::vector<SampleResult>& out_samples)
+{
+    @autoreleasepool {
+        const auto& cfg = weights_.config;
+        const int T = static_cast<int>(batch.token_ids.size());
+        const int B = static_cast<int>(batch.seqs.size());
+        if (T != B || B <= 0 || T > max_tokens_ ||
+            static_cast<int>(params.size()) != B ||
+            static_cast<int>(step_counters.size()) != B) {
+            return false;
+        }
+
+        bool has_rep = false;
+        int max_rep = 0;
+        StepMetaLayout meta = upload_batch_meta(batch, kv_, meta_buf_, &params, &step_counters, has_rep, max_rep);
+
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_.raw_queue();
+        id<MTLBuffer> wbuf = mtl_buf(weight_buf_);
+        id<MTLBuffer> mbuf = mtl_buf(meta_buf_);
+
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+        const int H = cfg.hidden_size;
+        const int Q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const int KV_dim = cfg.num_key_value_heads * cfg.head_dim;
+        const int inter = cfg.intermediate_size;
+        const float eps = cfg.norm_eps;
+        const int use_sandwich = cfg.use_sandwich_norm ? 1 : 0;
+        const bool is_fp8_kv = (kv_.kv_dtype() == KVDType::FP8_E4M3);
+
+        int max_pos = 0;
+        for (int p : batch.positions) max_pos = std::max(max_pos, p);
+
+        // 1. Embedding lookup
+        {
+            const TensorEntry* emb = weights_.find("model.embed_tokens.weight");
+            if (!emb) return false;
+            id<MTLComputePipelineState> pso = require_pso(metal_, "embed_lookup_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:wbuf offset:emb->data_offset atIndex:0];
+            [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:1];
+            [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:2];
+            [enc setBytes:&H length:sizeof(H) atIndex:3];
+            [enc setBytes:&T length:sizeof(T) atIndex:4];
+            int h4 = H / 4;
+            [enc dispatchThreadgroups:MTLSizeMake((h4 + 255) / 256, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // 2. 24 layers + 6 N-gram layers
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string lp = "model.layers." + std::to_string(l) + ".";
+            const LayerType ltype = cfg.layer_types[l];
+
+            // Pre-operator RMSNorm
+            {
+                const TensorEntry* wn = weights_.find(lp + "operator_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:wbuf offset:wn->data_offset atIndex:1];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            if (ltype == LayerType::CONV) {
+                encode_linear((__bridge void*)enc, lp + "conv.in_proj.weight",
+                              norm_buf_, 0, bcx_buf_, 0, T, 3 * H, H, false);
+                {
+                    const TensorEntry* cw = weights_.find(lp + "conv.conv.weight");
+                    ShortConvParams cp{H, kv_.conv_idx(l), cfg.num_conv_layers(), cfg.conv_L_cache, B};
+                    id<MTLComputePipelineState> pso = require_pso(metal_, "short_conv_fused_bf16");
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:mtl_buf(bcx_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:wbuf offset:cw->data_offset atIndex:1];
+                    [enc setBuffer:mtl_buf(kv_.conv_state_pool) offset:0 atIndex:2];
+                    [enc setBuffer:mtl_buf(conv_out_buf_) offset:0 atIndex:3];
+                    [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                encode_linear((__bridge void*)enc, lp + "conv.out_proj.weight",
+                              conv_out_buf_, 0, mlp_out_buf_, 0, T, H, H, false);
+            } else {
+                const bool is_full = (ltype == LayerType::FULL_ATTENTION);
+                encode_linear((__bridge void*)enc, lp + "self_attn.q_proj.weight",
+                              norm_buf_, 0, q_buf_, 0, T, Q_dim, H, false);
+                encode_linear((__bridge void*)enc, lp + "self_attn.k_proj.weight",
+                              norm_buf_, 0, k_buf_, 0, T, KV_dim, H, false);
+                encode_linear((__bridge void*)enc, lp + "self_attn.v_proj.weight",
+                              norm_buf_, 0, v_buf_, 0, T, KV_dim, H, false);
+                encode_linear((__bridge void*)enc, lp + "self_attn.gate_proj.weight",
+                              norm_buf_, 0, gate_buf_, 0, T, cfg.num_attention_heads, H, true);
+
+                AttnNormRopeParams nrp{};
+                nrp.T = T;
+                nrp.num_q_heads = cfg.num_attention_heads;
+                nrp.num_kv_heads = cfg.num_key_value_heads;
+                nrp.head_dim = cfg.head_dim;
+                nrp.eps = eps;
+                nrp.layer_dense_idx = is_full ? kv_.full_idx(l) : kv_.swa_idx(l);
+                nrp.num_type_layers = is_full ? cfg.num_full_attn_layers() : cfg.num_sliding_attn_layers();
+                nrp.num_pages = kv_.num_pages_total();
+                nrp.page_size = kv_.page_size();
+                nrp.max_pages_per_seq = kv_.max_pages_per_seq();
+                nrp.sliding_window = cfg.sliding_window;
+                nrp.store_mode = is_full ? (is_fp8_kv ? 2 : 1) : 3;
+
+                {
+                    const TensorEntry* qnw = weights_.find(lp + "self_attn.q_norm.weight");
+                    const TensorEntry* knw = weights_.find(lp + "self_attn.k_norm.weight");
+                    id<MTLComputePipelineState> pso = require_pso(metal_, "qk_norm_rope_kv_store");
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(k_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:mtl_buf(v_buf_) offset:0 atIndex:2];
+                    [enc setBuffer:wbuf offset:qnw->data_offset atIndex:3];
+                    [enc setBuffer:wbuf offset:knw->data_offset atIndex:4];
+                    [enc setBuffer:mtl_buf(is_full ? rope_full_inv_freq_ : rope_swa_inv_freq_) offset:0 atIndex:5];
+                    [enc setBuffer:mbuf offset:meta.pos_off atIndex:6];
+                    [enc setBuffer:mbuf offset:meta.slots_off atIndex:7];
+                    [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:8];
+                    [enc setBuffer:mtl_buf(is_full ? kv_.full_k_pool : kv_.swa_k_pool) offset:0 atIndex:9];
+                    [enc setBuffer:mtl_buf(is_full ? kv_.full_v_pool : kv_.swa_v_pool) offset:0 atIndex:10];
+                    [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:11];
+                    [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:12];
+                    [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:13];
+                    [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:14];
+                    [enc setBytes:&nrp length:sizeof(nrp) atIndex:15];
+                    [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads + cfg.num_key_value_heads, T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+
+                AttnParams ap{};
+                ap.T = T;
+                ap.B_seqs = B;
+                ap.num_q_heads = cfg.num_attention_heads;
+                ap.num_kv_heads = cfg.num_key_value_heads;
+                ap.head_dim = cfg.head_dim;
+                ap.scale = 1.0f / std::sqrt(float(cfg.head_dim));
+                ap.layer_dense_idx = nrp.layer_dense_idx;
+                ap.num_type_layers = nrp.num_type_layers;
+                ap.num_pages = kv_.num_pages_total();
+                ap.page_size = kv_.page_size();
+                ap.max_pages_per_seq = kv_.max_pages_per_seq();
+                ap.sliding_window = cfg.sliding_window;
+                ap.is_fp8 = is_fp8_kv ? 1 : 0;
+
+                if (is_full) {
+                    if ((max_pos + 1) >= 256) {
+                        int n_splits = std::min(MAX_ATTN_SPLITS, std::max(4, (max_pos + 1 + 63) / 64));
+                        ap.num_splits = n_splits;
+                        id<MTLComputePipelineState> p1 = require_pso(metal_, "attn_full_splitk_pass1");
+                        [enc setComputePipelineState:p1];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:9];
+                        [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:10];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_splits, cfg.num_attention_heads, B)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        id<MTLComputePipelineState> p2 = require_pso(metal_, "attn_full_splitk_reduce");
+                        [enc setComputePipelineState:p2];
+                        [enc setBuffer:mtl_buf(attn_split_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:2];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(cfg.num_attention_heads, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "attn_full_single");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.pos_off atIndex:2];
+                        [enc setBuffer:mbuf offset:meta.slots_off atIndex:3];
+                        [enc setBuffer:mtl_buf(kv_.page_table_buf) offset:0 atIndex:4];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:5];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:6];
+                        [enc setBuffer:mtl_buf(kv_.full_k_pool) offset:0 atIndex:7];
+                        [enc setBuffer:mtl_buf(kv_.full_v_pool) offset:0 atIndex:8];
+                        [enc setBuffer:mtl_buf(kv_.full_k_scales) offset:0 atIndex:9];
+                        [enc setBuffer:mtl_buf(kv_.full_v_scales) offset:0 atIndex:10];
+                        [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:11];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:12];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, cfg.num_attention_heads, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                } else {
+                    id<MTLComputePipelineState> pso = require_pso(metal_, "attn_swa_decode");
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:mtl_buf(q_buf_) offset:0 atIndex:0];
+                    [enc setBuffer:mtl_buf(gate_buf_) offset:0 atIndex:1];
+                    [enc setBuffer:mbuf offset:meta.pos_off atIndex:2];
+                    [enc setBuffer:mbuf offset:meta.slots_off atIndex:3];
+                    [enc setBuffer:mtl_buf(kv_.swa_k_pool) offset:0 atIndex:4];
+                    [enc setBuffer:mtl_buf(kv_.swa_v_pool) offset:0 atIndex:5];
+                    [enc setBuffer:mtl_buf(attn_out_buf_) offset:0 atIndex:6];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, cfg.num_attention_heads, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+
+                encode_linear((__bridge void*)enc, lp + "self_attn.o_proj.weight",
+                              attn_out_buf_, 0, mlp_out_buf_, 0, T, H, Q_dim, false);
+            }
+
+            // Sandwich post_operator_norm + residual add
+            {
+                const TensorEntry* pon = weights_.find(lp + "post_operator_norm.weight");
+                const TensorEntry* fallback_n = weights_.find(lp + "operator_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_residual_add_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                [enc setBuffer:wbuf offset:(pon ? pon->data_offset : fallback_n->data_offset) atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // Pre-FFN RMSNorm + SwiGLU MLP + post_ffn_norm residual
+            {
+                const TensorEntry* fn = weights_.find(lp + "ffn_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:wbuf offset:fn->data_offset atIndex:1];
+                [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            encode_swiglu_up_gate((__bridge void*)enc,
+                                  lp + "feed_forward.w1.weight",
+                                  lp + "feed_forward.w3.weight",
+                                  norm_buf_, mlp_gate_buf_, T, inter, H);
+            encode_linear((__bridge void*)enc, lp + "feed_forward.w2.weight",
+                          mlp_gate_buf_, 0, mlp_out_buf_, 0, T, H, inter, false);
+
+            {
+                const TensorEntry* pfn = weights_.find(lp + "post_ffn_norm.weight");
+                const TensorEntry* fallback_n = weights_.find(lp + "ffn_norm.weight");
+                id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_residual_add_bf16");
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                [enc setBuffer:mtl_buf(mlp_out_buf_) offset:0 atIndex:1];
+                [enc setBuffer:wbuf offset:(pfn ? pfn->data_offset : fallback_n->data_offset) atIndex:2];
+                [enc setBytes:&H length:sizeof(H) atIndex:3];
+                [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+                [enc setBytes:&use_sandwich length:sizeof(use_sandwich) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // Domain-Gated N-gram Injection
+            const int ng_idx = layer_to_ngram_[l];
+            if (opts_.enable_ngram && ng_idx >= 0) {
+                const auto& nc = cfg.ngram_configs[ng_idx];
+                const std::string np = "ngram." + std::to_string(ng_idx) + ".";
+                const TensorEntry* tbl = weights_.find(np + "table.weight");
+                if (tbl) {
+                    const TensorEntry* mults = weights_.find(np + "layer_multipliers");
+                    const TensorEntry* vsz   = weights_.find(np + "head_vocab_sizes");
+                    const TensorEntry* hoffs = weights_.find(np + "head_offsets");
+                    const bool is_i8 = (tbl->dtype == DType::INT8_ROW);
+
+                    NgramHashParams hp{};
+                    hp.T = T;
+                    hp.B_seqs = B;
+                    hp.ngram_idx = ng_idx;
+                    hp.num_ngram = static_cast<int>(cfg.ngram_configs.size());
+                    hp.n_heads = nc.n_heads();
+                    hp.heads_per_ngram = nc.heads_per_ngram;
+                    hp.head_dim = nc.head_dim();
+                    hp.embed_dim = nc.embed_dim;
+                    hp.eos_token_id = nc.eos_token_id;
+                    hp.pad_token_id = nc.pad_token_id;
+                    hp.is_int8_row = is_i8 ? 1 : 0;
+
+                    {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_hash_lookup");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                        [enc setBuffer:mbuf offset:meta.tok_seq_off atIndex:1];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:3];
+                        [enc setBuffer:wbuf offset:mults->data_offset atIndex:4];
+                        [enc setBuffer:wbuf offset:vsz->data_offset atIndex:5];
+                        [enc setBuffer:wbuf offset:hoffs->data_offset atIndex:6];
+                        [enc setBuffer:wbuf offset:tbl->data_offset atIndex:7];
+                        [enc setBuffer:wbuf offset:tbl->data_offset atIndex:8];
+                        [enc setBuffer:wbuf offset:(is_i8 ? tbl->scales_offset : tbl->data_offset) atIndex:9];
+                        [enc setBuffer:mtl_buf(ngram_emb_buf_) offset:0 atIndex:10];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake(hp.n_heads, T, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+                    {
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_update_tok_hist");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:0];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:1];
+                        [enc setBuffer:mtl_buf(kv_.ngram_tok_hist_pool) offset:0 atIndex:2];
+                        [enc setBytes:&hp.ngram_idx length:sizeof(hp.ngram_idx) atIndex:3];
+                        [enc setBytes:&hp.num_ngram length:sizeof(hp.num_ngram) atIndex:4];
+                        [enc setBytes:&B length:sizeof(B) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    }
+
+                    encode_linear((__bridge void*)enc, np + "key_proj.weight",
+                                  ngram_emb_buf_, 0, ngram_k_buf_, 0, T, H, nc.embed_dim, false);
+                    encode_linear((__bridge void*)enc, np + "value_proj.weight",
+                                  ngram_emb_buf_, 0, ngram_v_buf_, 0, T, H, nc.embed_dim, false);
+
+                    {
+                        const TensorEntry* nk = weights_.find(np + "norm_key.weight");
+                        const TensorEntry* nq = weights_.find(np + "norm_query.weight");
+                        const TensorEntry* dn = nc.use_domain_gate ? weights_.find(np + "domain_norm.weight") : nq;
+                        const TensorEntry* dgw = nc.use_domain_gate ? weights_.find(np + "domain_gate.weight") : nq;
+                        const TensorEntry* dgb = nc.use_domain_gate ? weights_.find(np + "domain_gate.bias") : nq;
+
+                        NgramGateParams gp{T, H, nc.norm_eps, nc.pad_token_id, nc.use_domain_gate ? 1 : 0};
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_gate_scale_bf16");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(ngram_k_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:2];
+                        [enc setBuffer:wbuf offset:nk->data_offset atIndex:3];
+                        [enc setBuffer:wbuf offset:nq->data_offset atIndex:4];
+                        [enc setBuffer:wbuf offset:dn->data_offset atIndex:5];
+                        [enc setBuffer:wbuf offset:dgw->data_offset atIndex:6];
+                        [enc setBuffer:wbuf offset:dgb->data_offset atIndex:7];
+                        [enc setBuffer:mbuf offset:meta.tok_ids_off atIndex:8];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    {
+                        const TensorEntry* ncw = weights_.find(np + "conv.weight");
+                        NgramConvParams ncp{H, ng_idx, static_cast<int>(cfg.ngram_configs.size()), nc.conv_pad(), B};
+                        id<MTLComputePipelineState> pso = require_pso(metal_, "ngram_dilated_conv_silu_add_bf16");
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+                        [enc setBuffer:mtl_buf(ngram_v_buf_) offset:0 atIndex:1];
+                        [enc setBuffer:wbuf offset:ncw->data_offset atIndex:2];
+                        [enc setBuffer:mtl_buf(kv_.ngram_conv_state_pool) offset:0 atIndex:3];
+                        [enc setBuffer:mbuf offset:meta.spans_off atIndex:4];
+                        [enc setBytes:&ncp length:sizeof(ncp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((H + 127) / 128, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+            }
+        }
+
+        // 3. Final RMSNorm (directly on all B decode rows in x_buf_ -> norm_buf_)
+        {
+            const TensorEntry* fn = weights_.find("model.embedding_norm.weight");
+            id<MTLComputePipelineState> pso = require_pso(metal_, "rms_norm_bf16");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:mtl_buf(x_buf_) offset:0 atIndex:0];
+            [enc setBuffer:wbuf offset:fn->data_offset atIndex:1];
+            [enc setBuffer:mtl_buf(norm_buf_) offset:0 atIndex:2];
+            [enc setBytes:&H length:sizeof(H) atIndex:3];
+            [enc setBytes:&eps length:sizeof(eps) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // 4. LM Head -> logits_buf_ [B, vocab_size] fp32
+        const std::string lm_name = (cfg.tie_word_embeddings || !weights_.has("lm_head.weight"))
+            ? "model.embed_tokens.weight"
+            : "lm_head.weight";
+        encode_linear((__bridge void*)enc, lm_name,
+                      norm_buf_, 0, logits_buf_, 0, B, cfg.vocab_size, H, true);
+
+        // 5. Optional repetition penalty + GPU-side exact sampling in the SAME command buffer!
+        const int vocab = cfg.vocab_size;
+        if (has_rep && max_rep > 0) {
+            id<MTLComputePipelineState> pso = require_pso(metal_, "apply_rep_penalty_fp32");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
+            [enc setBuffer:mbuf offset:meta.rep_hist_off atIndex:1];
+            [enc setBuffer:mbuf offset:meta.rep_spans_off atIndex:2];
+            [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((max_rep + 255) / 256, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        {
+            id<MTLComputePipelineState> pso = require_pso(metal_, "sample_logits_kernel");
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:mtl_buf(logits_buf_) offset:0 atIndex:0];
+            [enc setBuffer:mbuf offset:meta.sample_params_off atIndex:1];
+            [enc setBuffer:mbuf offset:meta.sample_out_off atIndex:2];
+            [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        if ([cmd status] == MTLCommandBufferStatusError) {
+            std::cerr << "Metal decode_step_sample error: "
+                      << ([[cmd error] localizedDescription] ? [[[cmd error] localizedDescription] UTF8String] : "unknown")
+                      << "\n";
+            return false;
+        }
+
+        double gpu_start = [cmd GPUStartTime];
+        double gpu_end = [cmd GPUEndTime];
+        if (gpu_end > gpu_start) {
+            last_gpu_ms_ = (gpu_end - gpu_start) * 1000.0;
+        }
+
+        // Read back ONLY 8 bytes per sequence!
+        const auto* res = reinterpret_cast<const GpuSampleOut*>(
+            static_cast<const uint8_t*>(meta_buf_.cpu_ptr) + meta.sample_out_off);
+        out_samples.resize(B);
+        for (int b = 0; b < B; ++b) {
+            out_samples[b].token_id = res[b].token_id;
+            out_samples[b].logprob  = res[b].logprob;
+        }
+        return true;
+    }
+}
+
+bool VoltronEngine::verify_tokens_logits(
+    SeqState& seq,
+    const std::vector<int32_t>& tokens,
+    int start_pos,
+    std::vector<float>& out_logits)
+{
+    const int k = static_cast<int>(tokens.size());
+    if (k <= 0 || seq.slot_id < 0) return false;
+
+    BatchInput batch;
+    batch.token_ids = tokens;
+    batch.positions.resize(k);
+    batch.seq_slots.assign(k, seq.slot_id);
+    batch.token_seq_idx.assign(k, 0);
+    batch.logit_indices.resize(k);
+    for (int i = 0; i < k; ++i) {
+        batch.positions[i] = start_pos + i;
+        batch.logit_indices[i] = i;
+    }
+    batch.seqs = {&seq};
+    batch.seq_lens_after = {start_pos + k};
+    batch.is_pure_decode = false;
+
+    return forward_logits(batch, out_logits, nullptr);
+}
+
+} // namespace voltron
