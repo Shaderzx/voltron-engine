@@ -55,20 +55,20 @@ J error_json(const std::string& msg, const char* type) {
 }
 bool boolean(const J& v, const char* key, bool fallback) {
     auto* f=v.find(key);
-    if (!f) return fallback;
+    if (!f || f->is_null()) return fallback;
     if (!f->is_bool()) throw BadRequest(std::string(key)+" must be boolean");
     return f->bval;
 }
 int integer(const J& v, const char* key, int fallback, int low=0) {
     auto* f=v.find(key);
-    if (!f) return fallback;
+    if (!f || f->is_null()) return fallback;
     if (!f->is_int() || f->ival < low || f->ival > std::numeric_limits<int>::max())
         throw BadRequest(std::string(key)+" is outside its integer range");
     return int(f->ival);
 }
 float decimal(const J& v, const char* key, float fallback, double low, double high) {
     auto* f=v.find(key);
-    if (!f) return fallback;
+    if (!f || f->is_null()) return fallback;
     double n=f->as_double();
     if (!f->is_number() || !std::isfinite(n) || n < low || n > high)
         throw BadRequest(std::string(key)+" is outside its numeric range");
@@ -280,12 +280,20 @@ void generate(int fd, const std::string& body, bool chat, VoltronEngine& engine,
     p.top_k=integer(input,"top_k",p.top_k);
     p.repetition_penalty=decimal(input,"repetition_penalty",1,std::numeric_limits<float>::min(),
                                  std::numeric_limits<float>::max());
-    if (const auto* seed=input.find("seed")) {
+    if (const auto* seed=input.find("seed"); seed && !seed->is_null()) {
         if (!seed->is_int()) throw BadRequest("seed must be an integer");
         p.seed=uint64_t(seed->ival);
     }
-    p.max_tokens=integer(input,input.has("max_completion_tokens") ? "max_completion_tokens" : "max_tokens",p.max_tokens);
-    p.thinking_budget=integer(input,"thinking_budget",cfg.default_thinking_budget);
+    p.max_tokens=integer(input,input.has("max_completion_tokens") ? "max_completion_tokens" : "max_tokens",4096);
+    p.enable_thinking = cfg.default_enable_thinking;
+    p.thinking_budget = cfg.default_thinking_budget;
+    if (const auto* re=input.find("reasoning_effort"); re && re->is_string()) {
+        if (re->sval == "none") { p.enable_thinking = false; p.thinking_budget = 0; }
+        else if (re->sval == "minimal" || re->sval == "low") { p.enable_thinking = true; p.thinking_budget = 256; }
+        else if (re->sval == "medium") { p.enable_thinking = true; p.thinking_budget = 512; }
+        else if (re->sval == "high") { p.enable_thinking = true; p.thinking_budget = 1024; }
+    }
+    p.thinking_budget=integer(input,"thinking_budget",p.thinking_budget);
     p.thinking_reserve=integer(input,"thinking_reserve",cfg.default_thinking_reserve);
     p.loop_guard=boolean(input,"loop_guard",cfg.default_loop_guard);
     if (!chat && input.find("logprobs") && input.find("logprobs")->is_int())
@@ -302,16 +310,27 @@ void generate(int fd, const std::string& body, bool chat, VoltronEngine& engine,
     if (chat) {
         auto* messages=input.find("messages");
         if (!messages || !messages->is_array() || messages->arr.empty()) throw BadRequest("messages must be a nonempty array");
-        for (auto& m : messages->arr)
+        bool has_dev=false;
+        for (const auto& m : messages->arr) {
             if (!m.is_object() || !m.find("role") || !m.find("role")->is_string()) throw BadRequest("missing message role");
+            if (m.find("role")->sval == "developer") has_dev=true;
+        }
+        JsonValue norm_msgs;
+        const JsonValue* use_msgs = messages;
+        if (has_dev) {
+            norm_msgs = *messages;
+            for (auto& m : norm_msgs.arr) {
+                if (m.find("role")->sval == "developer") m.set("role", str("system"));
+            }
+            use_msgs = &norm_msgs;
+        }
         auto* tools=input.find("tools");
         if (tools && !tools->is_array() && !tools->is_null()) throw BadRequest("tools must be an array");
-        p.enable_thinking = cfg.default_enable_thinking;
-        if (auto* kwargs=input.find("chat_template_kwargs")) {
+        if (auto* kwargs=input.find("chat_template_kwargs"); kwargs && !kwargs->is_null()) {
             if (!kwargs->is_object()) throw BadRequest("chat_template_kwargs must be an object");
-            p.enable_thinking=boolean(*kwargs,"enable_thinking",cfg.default_enable_thinking);
+            p.enable_thinking=boolean(*kwargs,"enable_thinking",p.enable_thinking);
         }
-        auto rendered=tok.apply_chat_template(*messages,tools,true,p.enable_thinking);
+        auto rendered=tok.apply_chat_template(*use_msgs,tools,true,p.enable_thinking);
         req->prompt_tokens=tok.encode(rendered);
         auto open=rendered.rfind("<think>"), close=rendered.rfind("</think>");
         inside=open!=std::string::npos && (close==std::string::npos || open>close);
@@ -536,7 +555,7 @@ void OpenAIServer::handle_client(int fd) {
         if (a==std::string::npos || b<=a || first.substr(b+1)!="HTTP/1.1") throw BadRequest("invalid HTTP request line");
         auto method=first.substr(0,a), path=first.substr(a+1,b-a-1);
         path=path.substr(0,path.find('?'));
-        size_t length=0; bool got_length=false;
+        size_t length=0; bool got_length=false, chunked=false;
         for (size_t pos=line+2; pos<end;) {
             line=data.find("\r\n",pos);
             std::string_view header(data.data()+pos,line-pos);
@@ -548,7 +567,12 @@ void OpenAIServer::handle_client(int fd) {
             auto value=header.substr(split+1);
             while (!value.empty() && (value.front()==' ' || value.front()=='\t')) value.remove_prefix(1);
             while (!value.empty() && (value.back()==' ' || value.back()=='\t')) value.remove_suffix(1);
-            if (name=="transfer-encoding") throw BadRequest("Content-Length is required for request bodies");
+            if (name=="transfer-encoding") {
+                std::string low(value);
+                for (char& c : low) if (c>='A' && c<='Z') c=char(c+32);
+                if (low.find("chunked")!=std::string::npos) chunked=true;
+                else throw BadRequest("unsupported Transfer-Encoding");
+            }
             if (name=="content-length") {
                 auto [ptr,ec]=std::from_chars(value.data(),value.data()+value.size(),length);
                 if (got_length || ec!=std::errc{} || ptr!=value.data()+value.size() || length>32*1024*1024)
@@ -556,15 +580,45 @@ void OpenAIServer::handle_client(int fd) {
                 got_length=true;
             }
         }
+        if (method=="OPTIONS") {
+            write_all(fd,"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
+            return;
+        }
         if (method=="GET" && path=="/health") { handle_health(fd); return; }
         if (method=="GET" && path=="/v1/models") { handle_models(fd); return; }
         if (method!="POST" || (path!="/v1/completions" && path!="/v1/chat/completions")) {
             response(fd,"404 Not Found",error_json("unknown endpoint","invalid_request_error")); return;
         }
-        if (!got_length) throw BadRequest("missing Content-Length");
         data.erase(0,end+4);
-        while (data.size()<length) read_more();
-        data.resize(length);
+        if (chunked) {
+            std::string decoded;
+            size_t pos=0;
+            for (;;) {
+                size_t crlf;
+                while ((crlf=data.find("\r\n",pos))==std::string::npos) {
+                    if (data.size()-pos>1024) throw BadRequest("invalid chunk header");
+                    read_more();
+                }
+                std::string_view hex(data.data()+pos,crlf-pos);
+                if (auto sc=hex.find(';'); sc!=std::string_view::npos) hex=hex.substr(0,sc);
+                while (!hex.empty() && (hex.front()==' ' || hex.front()=='\t')) hex.remove_prefix(1);
+                while (!hex.empty() && (hex.back()==' ' || hex.back()=='\t')) hex.remove_suffix(1);
+                size_t csz=0;
+                auto [ptr,ec]=std::from_chars(hex.data(),hex.data()+hex.size(),csz,16);
+                if (ec!=std::errc{} || ptr!=hex.data()+hex.size() || decoded.size()+csz>32*1024*1024)
+                    throw BadRequest("invalid chunk size");
+                pos=crlf+2;
+                if (csz==0) break;
+                while (data.size()<pos+csz+2) read_more();
+                decoded.append(data.data()+pos,csz);
+                pos+=csz+2;
+            }
+            data=std::move(decoded);
+        } else {
+            if (!got_length) throw BadRequest("missing Content-Length");
+            while (data.size()<length) read_more();
+            data.resize(length);
+        }
         if (path=="/v1/completions") handle_completions(fd,data);
         else handle_chat_completions(fd,data);
     } catch (const Disconnected&) {
